@@ -75,6 +75,7 @@ object OneiosSystem {
         Profiles.ID_S_8850,
         Profiles.ID_S_8850_JP,
         Profiles.ID_S_9965,
+        Profiles.ID_S_9945,
         Profiles.ID_A56,
     )
 
