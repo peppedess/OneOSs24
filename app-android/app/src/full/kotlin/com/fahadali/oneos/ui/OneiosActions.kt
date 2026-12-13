@@ -14,6 +14,7 @@ import com.fahadali.oneos.core.model.OneiosImageChoice
 import com.fahadali.oneos.core.model.OneiosKind
 import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.model.Units
+import com.fahadali.oneos.core.root.OneiosCorefp
 import com.fahadali.oneos.core.root.OneiosFlow
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosToolJob
@@ -178,8 +179,8 @@ internal object OneiosActions {
 
     /**
      * Make iOS image ([OneiosToolJob.Flow.MAKE_IMAGE]), asked first: which iOS this phone makes when it offers more
-     * than one ([OneiosJob.imageChoices]: "iOS 27.0.1 (24A446), tested" first and recommended, then "iOS 27.2.1
-     * (24B156), new: not booted yet", each with its download and the room it needs; the Galaxy A56 only iOS 16.5),
+     * than one ([OneiosJob.imageChoices]: "iOS 27.2.1 (24B156), recommended" first, then "iOS 27.0.1 (24A446), older",
+     * each with its download and the room it needs; the Galaxy A56 only iOS 16.5),
      * then the pick's download (about 11 GB from Apple, once; iOS 16.5 about 5.8 GB), the free room it needs while it
      * builds (the choice's room; the tool checks the exact room itself before it downloads anything) and the room this
      * phone has now. The pick is what make-image builds. While the flow runs, its screen opens instead.
@@ -259,6 +260,32 @@ internal object OneiosActions {
             .setPositiveButton(R.string.oneios_kernel_restore) { _, _ -> OneiosJob.restoreKernel(a) }.show()
     }
 
+    /**
+     * Apple Music's FairPlay kit onto the staged image set ([OneiosCorefp]; docs/corefp.md): if Apple Music is
+     * installed on this phone, places directly from its APK (no network); otherwise asks for explicit one-tap
+     * consent to download the APK from APKPure (never installed), extract only `libCoreFP.so`, and delete the APK.
+     */
+    fun confirmCorefp(a: AppCompatActivity) {
+        if (OneiosJob.state.busy || OneiosToolJob.state.busy) return
+        val installed = OneiosCorefp.installed(a.applicationContext.packageManager)
+        val problem = OneiosCorefp.problem(installed)
+        if (problem != null) {
+            AlertDialog.Builder(a).setTitle(R.string.oneios_corefp_fetch_title)
+                .setMessage(R.string.oneios_corefp_fetch_confirm)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.oneios_corefp_fetch_run) { _, _ -> OneiosJob.fetchAndPlaceCorefp(a) }.show()
+            return
+        }
+        val who = buildString {
+            append(installed!!.packageName)
+            installed.versionName?.let { append(" ").append(it) }
+        }
+        AlertDialog.Builder(a).setTitle(R.string.oneios_corefp)
+            .setMessage(a.getString(R.string.oneios_corefp_confirm, who))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_corefp_run) { _, _ -> OneiosJob.placeCorefp(a) }.show()
+    }
+
     /** The step's name, as Set up iOS 27's checklist says it. */
     fun stepTitle(a: AppCompatActivity, step: OneiosFlow.Step): String = a.getString(
         when (step) {
@@ -294,6 +321,36 @@ internal object OneiosActions {
             OneiosFlow.Job.STAGE_KB -> R.string.oneios_running_stage_kb
             OneiosFlow.Job.FINISH_KERNEL -> R.string.oneios_running_finish_kernel
             OneiosFlow.Job.RESTORE_KERNEL -> R.string.oneios_running_restore_kernel
+            OneiosFlow.Job.COREFP_PLACE -> R.string.oneios_running_corefp
+            OneiosFlow.Job.COREFP_FETCH -> R.string.oneios_running_corefp_fetch
+            OneiosFlow.Job.PATCHES -> R.string.oneios_running_patches
+            OneiosFlow.Job.ADDON_MERGE -> R.string.oneios_running_addon
+            OneiosFlow.Job.SAPD_KIT -> R.string.oneios_running_sapd_kit
+            OneiosFlow.Job.SAPD_PLACE -> R.string.oneios_running_sapd
         },
     )
+
+    /**
+     * The staged runtime's add-on into the image set ([OneiosJob.mergeAddon]; root's `addon-merge`), asked first:
+     * the dialog says which three files change and that a refusal leaves the set as it was.
+     */
+    fun confirmAddonMerge(a: AppCompatActivity) {
+        if (OneiosJob.state.busy || OneiosToolJob.state.busy) return
+        AlertDialog.Builder(a).setTitle(R.string.oneios_patches_addon)
+            .setMessage(R.string.oneios_patches_addon_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_patches_addon_run) { _, _ -> OneiosJob.mergeAddon(a) }.show()
+    }
+
+    /**
+     * The SAPD kit fetched into the stage and placed in the image set ([OneiosJob.placeSapd]; root's `sapd-kit`
+     * and `sapd-place`), asked first: the dialog says what is fetched and which three files change.
+     */
+    fun confirmSapd(a: AppCompatActivity) {
+        if (OneiosJob.state.busy || OneiosToolJob.state.busy) return
+        AlertDialog.Builder(a).setTitle(R.string.oneios_patches_sapd)
+            .setMessage(R.string.oneios_patches_sapd_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_patches_sapd_run) { _, _ -> OneiosJob.placeSapd(a) }.show()
+    }
 }

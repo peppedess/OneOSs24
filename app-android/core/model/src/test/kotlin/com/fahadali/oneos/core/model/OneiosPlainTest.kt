@@ -59,7 +59,7 @@ class OneiosPlainTest {
         assertEquals(OneiosPart.PHONE, of("iOS runs on the Galaxy S24 Ultra (SM-S928) only; this phone is SM-S918B").part)
         // (an older switch's refusal) Its words name both phones it runs on now: the A56 with iOS 16.5, untested there.
         assertEquals(
-            "It runs on the Galaxy S24 Ultra (SM-S928), and on the Galaxy A56 (SM-A566) with iOS 16.5 (untested there).",
+            "It runs on the Galaxy S24 Ultra (SM-S928), and experimentally on the Galaxy A55 (SM-A556) and A56 (SM-A566) with iOS 16.5.",
             of("iOS runs on the Galaxy S24 Ultra (SM-S928) only; this phone is SM-S918B").line,
         )
         // Root's busybox line comes before the preflight could run; the preflight's own (with the paths) after the stage.
@@ -214,6 +214,13 @@ class OneiosPlainTest {
         assertEquals("runtime 0.1.25 - 40 99 5 kernel/xnu.macho $bid 24A446:kernel/xnu.macho:$bid,24B156:kernel/24B156/xnu.macho:$bid2", both.encode())
         assertEquals(both, OneiosStaged.decode(both.encode()))
         assertEquals(OneiosStaged.Kernel("24B156", "kernel/24B156/xnu.macho", bid2), both.kernelFor("24B156"))
+        // 24B156-default runtime record: 24B156 lives at kernel/xnu.macho and 24A446 at kernel/24A446/xnu.macho.
+        val bDefault = OneiosStaged(
+            OneiosKind.RUNTIME, "0.1.76", null, 95, 99L, 5L, "kernel/xnu.macho", bid2,
+            kernels = listOf(OneiosStaged.Kernel("24B156", "kernel/xnu.macho", bid2), OneiosStaged.Kernel("24A446", "kernel/24A446/xnu.macho", bid)),
+        )
+        assertEquals(OneiosStaged.Kernel("24B156", "kernel/xnu.macho", bid2), bDefault.kernelFor("24B156"))
+        assertEquals(OneiosStaged.Kernel("24A446", "kernel/24A446/xnu.macho", bid), bDefault.kernelFor("24A446"))
         for (bad in listOf("runtime 0.1.25 - 40 99 5 kernel/xnu.macho $bid 24B156:kernel/24B156/xnu.macho", "runtime 0.1.25 - 40 99 5 kernel/xnu.macho $bid x:a:b", "runtime 0.1.25 - 40 99 5 kernel/xnu.macho $bid 24B156:../x:$bid2")) {
             assertNull(bad, OneiosStaged.decode(bad))
         }
@@ -232,9 +239,9 @@ class OneiosPlainTest {
         val noKernel = OneiosPlain.makeImage(OneiosMakeImageSteps.RUNTIME, OneiosToolFlow.End.REFUSED, OneiosMakeImageSteps.NO_BUILD_KERNEL, "x")
         assertEquals("This runtime has no kernel for this iOS", noKernel.title)
         assertTrue(noKernel.line, noKernel.line.startsWith("Get the latest OneiOS runtime"))
-        val noKb = OneiosPlain.makeImage(OneiosMakeImageSteps.KBINPUT, OneiosToolFlow.End.REFUSED, OneiosMakeImageSteps.NO_KB, "x")
-        assertEquals("This OneOS can't make this iOS yet", noKb.title)
-        assertTrue(noKb.line, noKb.line.contains("Update OneOS"))
+        val noKb = OneiosPlain.makeImage(OneiosMakeImageSteps.RUNTIME, OneiosToolFlow.End.REFUSED, OneiosMakeImageSteps.NO_KB, "x")
+        assertEquals("This runtime has no pairing files for this iOS", noKb.title)
+        assertTrue(noKb.line, noKb.line.contains("latest OneiOS runtime"))
     }
 
     /**
@@ -318,5 +325,51 @@ class OneiosPlainTest {
         val refused = of("Root was refused. Allow root for OneOS in your root manager (KernelSU, Magisk or APatch), then Check again (exit 1)")
         assertEquals("Root isn't allowed for OneOS", refused.title)
         assertEquals(OneiosPart.PHONE, refused.part)
+    }
+
+    /**
+     * The FairPlay, Apple ID shim and SAPD pieces (root's `patches`, `addon-merge`, `sapd-kit`, `sapd-place`): a
+     * runtime whose oneios-tool has no command says to get a newer OneiOS runtime, and anything else says that the
+     * staged runtime's tool stopped with a reason and the set is as it was.
+     */
+    @Test
+    fun thePiecesRefusalsSayGetANewerRuntimeOrThatTheSetIsAsItWas() {
+        for (p in listOf(
+            "the patch list needs a newer runtime (its oneios-tool has no image patches)",
+            "the runtime add-on needs a newer runtime (its oneios-tool has no image addon-merge)",
+            "the SAPD placement needs a newer runtime (its oneios-tool has no image sapd-place)",
+            "the SAPD kit needs a newer runtime (its oneios-tool has no sapd kit-fetch)",
+            "the Apple Music fetch needs a newer runtime (its oneios-tool has no corefp fetch)",
+            "this runtime has no bin/oneios-tool: get a newer runtime",
+        )) {
+            val m = of(p)
+            assertEquals(p, "Get a newer OneiOS runtime", m.title)
+            assertEquals(p, OneiosFix.GET_RUNTIME, m.fix)
+            assertEquals(p, OneiosPart.RUNTIME, m.part)
+            assertPlain(m)
+        }
+        val list = of("the patch list: oneios-tool's done line is not as expected: @@PATCHES done: 16 items")
+        assertEquals("The patch list didn't load", list.title)
+        assertEquals(OneiosFix.CHECK_AGAIN, list.fix)
+        assertPlain(list)
+        for (p in listOf(
+            "the runtime add-on: oneios-tool left other files than kernel.kc.gpuaddon, owner-trust.json and manifest.json",
+            "the SAPD placement: the tool's manifest.json does not name this set's kernel.kc",
+            "the SAPD kit: sapd/mescal.bin is not the file the tool named",
+            "the SAPD kit: /data/local/tmp/oneios/sapd-kit is not empty",
+        )) {
+            val m = of(p)
+            assertEquals(p, "The pieces didn't go in", m.title)
+            assertEquals(p, OneiosPart.IMAGE, m.part)
+            assertTrue(p, m.line.contains("image set is as it was"))
+            assertPlain(m)
+        }
+        val fetchErr = of("the Apple Music fetch: the fetch's server answered 404")
+        assertEquals("The FairPlay kit didn't go in", fetchErr.title)
+        assertEquals(OneiosPart.IMAGE, fetchErr.part)
+        assertPlain(fetchErr)
+        assertEquals(OneiosPart.IMAGE, of("the Apple Music fetch: network error").part)
+        assertEquals("The FairPlay kit didn't go in", of("the Apple Music fetch: network error").title)
+        assertPlain(of("the Apple Music fetch: network error"))
     }
 }

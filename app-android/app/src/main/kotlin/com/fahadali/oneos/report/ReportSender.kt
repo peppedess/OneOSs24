@@ -1,5 +1,7 @@
 package com.fahadali.oneos.report
 
+import com.fahadali.oneos.AppText
+import com.fahadali.oneos.R
 import com.fahadali.oneos.BuildConfig
 import android.os.Build
 import com.fahadali.oneos.core.model.CustomRomRule
@@ -49,7 +51,7 @@ object ReportSender {
         check(available) { "this build has no report service" }
         val (code, text) = post("/v1/signin", "application/json", 0) {}
         if (code != 200) throw Failed(message(code, text))
-        return ReportReply.signin(text) ?: throw Failed("The report service gave no sign-in link")
+        return ReportReply.signin(text) ?: throw Failed(AppText.get(R.string.report_no_signin_link))
     }
 
     /** Asks whether the user pressed Start for [code]. */
@@ -88,6 +90,14 @@ object ReportSender {
 
     /** Send is offered: this build has the service and the phone is not a custom ROM. */
     val offered: Boolean get() = available && refusal == null
+
+    /**
+     * 0.5.46 (owner: "the send button is greyed out, normal users get confused"): Send to the OneOS team
+     * (SendReportActivity) has posted through Telegram since 0.5.24 and needs no service, but its rows were
+     * still gated on [offered], which needs the old service's address that release builds no longer have:
+     * no Send anywhere, only Share. Offered on every stock One UI phone now.
+     */
+    val telegramSendOffered: Boolean get() = refusal == null
 
     /** [progress]: bytes sent so far of the zip's size. */
     fun send(record: ReportRecord, zip: File?, pass: String? = null, progress: (sent: Long, total: Long) -> Unit = { _, _ -> }) {
@@ -174,10 +184,10 @@ object ReportSender {
     private fun message(code: Int, text: String): String {
         val reason = Regex("\"error\"\\s*:\\s*\"([^\"]{1,200})\"").find(text)?.groupValues?.get(1)
         return when (code) {
-            403 -> reason ?: "The report service refused this report"
-            503 -> "Telegram could not be checked right now: try again in a minute"
-            429 -> "Too many reports from this network right now: try again in a minute"
-            else -> "The report service answered $code${reason?.let { " ($it)" } ?: ""}"
+            403 -> reason ?: AppText.get(R.string.report_refused)
+            503 -> AppText.get(R.string.report_telegram_unchecked)
+            429 -> AppText.get(R.string.report_too_many)
+            else -> AppText.get(R.string.report_service_answered, code, reason?.let { " ($it)" } ?: "")
         }
     }
 }

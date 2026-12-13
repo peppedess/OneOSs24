@@ -1,7 +1,7 @@
 package com.fahadali.oneos.core.root
 
 import com.fahadali.oneos.core.model.OneiosChecks
-import com.fahadali.oneos.core.model.OneiosKbFiles
+import com.fahadali.oneos.core.model.OneiosKb
 import com.fahadali.oneos.core.model.OneiosKind
 import com.fahadali.oneos.core.model.OneiosLogs
 import com.fahadali.oneos.core.model.OneiosManifests
@@ -81,13 +81,67 @@ object OneiosRoot {
         UNTOOL("untool", Stdin.NONE),
 
         /**
-         * xnuhost's switches (docs/oneios.md, "UI (2026-11-25)"): the staged image's overlay/userland/xnuhost.conf, read
-         * and changed through the staged bin/oneios-tool on a copy of root's, the image's lists rewritten after a change
-         * ([OneiosConf]). Its one word is the operation ([CONF_OPS]); stdin carries `set`'s and `unset`'s names, or
-         * the text of `write` and `check` (empty for the others).
+         * xnuhost's switches (docs/oneios.md, "UI (2026-11-25)"): the separate mutable $STAGE/config/xnuhost.conf
+         * (outside image/ and manifest.json, overriding the image's defaults), read and changed through the staged
+         * bin/oneios-tool on root's copy in $STAGE/conf; the changes are installed atomically into config/ without
+         * touching image/, manifest.json, image.sha256, image.ids or kernel.prev/ ([OneiosConf]). Its one word is the
+         * operation ([CONF_OPS]); stdin carries `set`'s and `unset`'s names, or the text of `write` and `check`
+         * (empty for the others).
          */
-        CONF("conf", Stdin.DATA);
+        CONF("conf", Stdin.DATA),
+
+        /**
+         * The FairPlay kit onto the staged image set ([OneiosCorefp], docs/corefp.md): the installed Apple
+         * Music package's APKs (`sourceDir` plus any Play Store `splitSourceDirs`, the app's own read of it),
+         * or the stage's fetched folder (`$STAGE/corefp-fetch`). The staged runtime's
+         * `oneios-tool image corefp-place` writes `overlay/userland/corefp/...` and a manifest into root's scratch
+         * folder; root checks every file line and moves them in, rewriting image.sha256, image.ids and
+         * manifest.json. Never during a session.
+         */
+        COREFP_PLACE("corefp-place", Stdin.NONE),
+
+        /**
+         * Read only: what the staged set and its runtime carry of the FairPlay, Apple ID shim and SAPD pieces
+         * ([OneiosPatches]): the staged runtime's `oneios-tool image patches --stage STAGE`, one
+         * `@@RESULT patch <id> <state> <detail>` line per item and `@@RESULT patches <applied> <missing> <unknown>`.
+         * Root writes nothing. Refuses during a session.
+         */
+        PATCHES("patches", Stdin.NONE),
+
+        /**
+         * The staged runtime's add-on into the image set (`oneios-tool image addon-merge --stage STAGE --out DIR
+         * [--replace]`): `kernel.kc.gpuaddon`, `overlay/userland/owner-trust.json` and the set's `manifest.json`,
+         * checked and moved in as `corefp-place` does. `args` may carry `replace`, taking the runtime's members
+         * over the sidecar's stale ones. Never during a session; a refusal leaves the set as it was.
+         */
+        ADDON_MERGE("addon-merge", Stdin.NONE),
+
+        /**
+         * The SAPD kit of a folder of the stage into the image set (`oneios-tool image sapd-place --stage STAGE
+         * --out DIR --kit KITDIR`): the same three files as [ADDON_MERGE]. Never during a session.
+         */
+        SAPD_PLACE("sapd-place", Stdin.NONE),
+
+        /**
+         * The SAPD kit into a folder of the stage (`oneios-tool sapd kit-fetch --out DIR`): root checks every
+         * `@@KIT file:` line against what the tool wrote. Never during a session.
+         */
+        SAPD_KIT("sapd-kit", Stdin.NONE),
+
+        /**
+         * Apple Music's APK/XAPK into a folder of the stage (`oneios-tool corefp fetch --out DIR`), when Apple
+         * Music is not installed on this phone: root checks every `@@APKFET file:` line against what the tool
+         * wrote. Never installed; [COREFP_PLACE] extracts only `libCoreFP.so` and removes the folder. Never
+         * during a session.
+         */
+        COREFETCH("corefetch", Stdin.NONE);
     }
+
+    /** The folder of the stage the app fetches the SAPD kit into ([SAPD_KIT]) and places from ([SAPD_PLACE]). */
+    const val SAPD_KIT_DIR = "$STAGE/sapd-kit"
+
+    /** The folder of the stage the app fetches Apple Music's APK into ([COREFETCH]) and places from ([COREFP_PLACE]). */
+    const val COREFP_FETCH_DIR = "$STAGE/corefp-fetch"
 
     /** What the launcher's checks look at: the phone, or a fake root in the tests. */
     data class Layout(val stage: String, val sh: String, val proc: String, val uid: String, val owner: String) {
@@ -96,7 +150,7 @@ object OneiosRoot {
         }
     }
 
-    private val TOKEN = Regex("^[A-Za-z0-9][A-Za-z0-9._+,/-]{0,199}$")
+    private val TOKEN = Regex("^[A-Za-z0-9/+][A-Za-z0-9._+,/~=-]{0,310}$")
     private val DEC = Regex("^[0-9]{1,18}$")
 
     /** `conf`'s operations: read (load: the catalog and the file; show; check: stdin's text, nothing written) and write. */
@@ -111,7 +165,7 @@ object OneiosRoot {
 
     /** The pairing files of another Apple build than 24A446 (`kb-24B156`): `kbinput`'s, `kbcache`'s and `finish kernel`'s last word. */
     private val KBDIR = Regex("^kb-[0-9A-Z]{3,20}$")
-    private val XNU = Regex("^kernel/[A-Za-z0-9._-]{1,40}/xnu\\.macho$")
+    private val XNU = Regex("^kernel/(?:[A-Za-z0-9._-]{1,40}/)?xnu\\.macho$")
     private val KINDS = OneiosKind.entries.map { it.word }.toSet()
 
     /** Problems with these arguments for [verb]; empty = the launcher may carry them. */
@@ -174,17 +228,17 @@ object OneiosRoot {
                     need(5); arg(1, DEC, "a file count"); arg(2, DEC, "a format"); arg(3, WORD, "a version"); arg(4, WORD, "a build")
                 }
                 "kernel" -> {
-                    // Another Apple build's kernel (iOS 27.2.1): its kb-<BUILD> and the runtime's xnu path for it.
+                    // Explicit pairing folder (`kb` or `kb-<BUILD>`) and runtime xnu path (`kernel/xnu.macho` or `kernel/<dir>/xnu.macho`).
                     if (args.size != 3 && args.size != 5) p += "finish kernel takes 3 or 5 arguments, got ${args.size}"
                     arg(1, HEX64, "a kernel SHA-256"); arg(2, BID, "a build id")
-                    arg(3, KBDIR, "kb-<BUILD>")
-                    args.getOrNull(4)?.let { if (!OneiosManifests.validPath(it) || !XNU.matches(it)) p += "finish: '${it.take(40)}' is not a kernel/<dir>/xnu.macho path" }
+                    args.getOrNull(3)?.let { if (it != "kb" && !KBDIR.matches(it)) p += "finish: '${it.take(40)}' is not kb or kb-<BUILD>" }
+                    args.getOrNull(4)?.let { if (!OneiosManifests.validPath(it) || !XNU.matches(it)) p += "finish: '${it.take(40)}' is not a kernel/xnu.macho or kernel/<dir>/xnu.macho path" }
                 }
                 else -> p += "finish: runtime, image or kernel"
             }
             Verb.KBINPUT -> {
                 if (args.size != 3 && args.size != 4) p += "kbinput takes 3 or 4 arguments, got ${args.size}"
-                args.getOrNull(0)?.let { if (!OneiosKbFiles.allowed(it)) p += "kbinput: '${it.take(40)}' is not a kernel-build input" }
+                args.getOrNull(0)?.let { if (it != "kernelcache.macho") p += "kbinput: '${it.take(40)}' is not kernelcache.macho" }
                 arg(1, DEC, "a size"); arg(2, HEX64, "a SHA-256"); arg(3, KBDIR, "kb-<BUILD>")
             }
             Verb.KBCACHE -> {
@@ -210,6 +264,34 @@ object OneiosRoot {
                 args.getOrNull(1)?.let { if (it != "0" && it != "1") p += "switch: the tick is 0 or 1" }
                 args.getOrNull(2)?.let { if (it !in SESSION_MODES) p += "switch: the session mode is hosted or takeover" }
             }
+            Verb.COREFP_PLACE -> {
+                // Either the fetched folder of the stage ($STAGE/corefp-fetch) as a single argument, or 1..64
+                // installed package APK paths (/data/app/~~.../com.apple.android.music-.../base.apk plus any
+                // Play Store split APKs): plain absolute paths without `..`; root checks stage or package ownership.
+                if (args.isEmpty() || args.size > 64) {
+                    p += "corefp-place takes 1 stage folder or 1..64 APK paths, got ${args.size}"
+                } else if (args.size == 1 && STAGE_DIR.matches(args[0]) && ".." !in args[0]) {
+                    // Single stage folder (or plain APK path without `~`/`=`).
+                } else {
+                    args.forEach {
+                        if (!APK.matches(it) || ".." in it) {
+                            p += "corefp-place: '${it.take(40)}' is not an APK or stage folder path"
+                        }
+                    }
+                }
+            }
+            Verb.PATCHES -> need(0)
+            Verb.ADDON_MERGE -> {
+                if (args.size != 0 && args != listOf("replace")) p += "addon-merge takes no arguments or replace, got ${args.size}"
+            }
+            Verb.SAPD_PLACE, Verb.SAPD_KIT, Verb.COREFETCH -> {
+                // A folder of the stage (the app's /data/local/tmp/oneios/sapd-kit or corefp-fetch): a plain
+                // absolute path, never a `..`; root checks that it is inside the stage.
+                need(1)
+                args.getOrNull(0)?.let {
+                    if (!STAGE_DIR.matches(it) || ".." in it) p += "${verb.word}: '${it.take(40)}' is not a plain folder path"
+                }
+            }
         }
         return p
     }
@@ -234,6 +316,12 @@ object OneiosRoot {
     }
 
     private val PATH = Regex("^/[A-Za-z0-9._/-]+$")
+
+    /** An installed Apple Music package APK: a plain absolute path ending `.apk` (Android 11+ /data/app/~~...=... paths use `~` and `=`). */
+    private val APK = Regex("^/[A-Za-z0-9._/~=-]{1,300}\\.apk$")
+
+    /** A folder of the stage: a plain absolute path without `..` (root checks that it is inside the stage). */
+    private val STAGE_DIR = Regex("^/[A-Za-z0-9._/-]{1,200}$")
 
     const val TEMPLATE = $$"""umask 077
 set -- @ARGS@
@@ -323,6 +411,8 @@ data class OneiosStatus(
     val kb: Kb = Kb(null, 0),
     /** The staged kernel-build inputs of other Apple builds (`kb-<BUILD>/`, root's `kbset` lines), by build. */
     val kbs: Map<String, Kb> = emptyMap(),
+    /** The prelink pairing tables bundled in the staged runtime (`runtime/lib/kb/<BUILD>/`, root's `rtkb` lines), by build. */
+    val runtimeKbs: Map<String, OneiosKb> = emptyMap(),
     /** "inplace", "failsafe" or "reboot": how the last session came back; null = none yet. */
     val lastReturn: String? = null,
     val lastReturnDetail: String? = null,
@@ -380,6 +470,9 @@ data class OneiosStatus(
                     "kbset" -> if (w.size >= 4 && Regex("^[0-9A-Z]{3,20}$").matches(w[1])) s = s.copy(
                         kbs = s.kbs + (w[1] to Kb(w[2].takeIf { it != "none" }, w[3].toIntOrNull()?.coerceIn(0, 999) ?: 0)),
                     )
+                    "rtkb" -> if (w.size >= 3 && Regex("^[0-9A-Z]{3,20}$").matches(w[1]) && Regex("^[0-9a-f]{64}$").matches(w[2])) {
+                        s = s.copy(runtimeKbs = s.runtimeKbs + (w[1] to OneiosKb(w[1], "iPhone18,2", w[2], "lib/kb/${w[1]}")))
+                    }
                     "session" -> s = s.copy(sessionOpen = w.getOrNull(1) == "open", sessionState = w.getOrNull(2))
                     "outcome" -> if (w.getOrNull(1) in setOf("inplace", "failsafe", "reboot")) {
                         s = s.copy(lastReturn = w[1], lastReturnDetail = rest(3))

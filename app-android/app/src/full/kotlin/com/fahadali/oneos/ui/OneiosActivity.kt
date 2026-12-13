@@ -46,6 +46,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
     private lateinit var primaryColors: ColorStateList
     private var unsubscribe: (() -> Unit)? = null
     private var started = false
+    private var telemetryPrompt: AlertDialog? = null
 
     /** The checklist's rows by step, rebound in place for a byte count (rebuilt only when the page's shape changes). */
     private val rows = HashMap<OneiosSteps.Id, View>()
@@ -111,8 +112,21 @@ class OneiosActivity : EdgeToEdgeActivity() {
         UpdateCheck.run(this)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) offerTelemetryConsent()
+    }
+
+    private fun offerTelemetryConsent() {
+        if (started && telemetryPrompt?.isShowing != true) {
+            telemetryPrompt = OneiosReporting.offerTelemetryConsent(this)
+        }
+    }
+
     override fun onStop() {
         started = false
+        telemetryPrompt?.dismiss()
+        telemetryPrompt = null
         ticker.removeCallbacks(tick)
         ticker.removeCallbacks(returnRecheck)
         unsubscribe?.invoke()
@@ -137,6 +151,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
             Toast.makeText(this, getString(R.string.oneios_logs_share_failed, it), Toast.LENGTH_LONG).show()
         }
         val s = OneiosJob.state
+        if (hasWindowFocus()) offerTelemetryConsent()
         val t = OneiosToolJob.state
         val input = OneiosStepRow.input(this)
         val steps = OneiosSteps.of(input)
@@ -245,14 +260,14 @@ class OneiosActivity : EdgeToEdgeActivity() {
         if (st?.image != null) PrebootCards.row(state, getString(R.string.oneios_page_data), flow.dataLine ?: getString(R.string.environment_unknown))
         // Last session: how it came back; it opens the session logs (no step of their own).
         OneiosFlow.lastReturn(st)?.let { PrebootCards.row(state, getString(R.string.oneios_page_last), it.title + "\n" + it.line, chevron = true) { startActivity(OneiosLogsActivity.intent(this)) } }
-        // One-tap Share logs right on the main iOS page (bundles session logs, switch/return logs, iOS last-boot log and versions).
+        // Guided reports preview text before sharing. A diagnostic ZIP is always a separate choice.
         val exporting = OneiosLogsJob.state.exporting
         if (exporting != null) {
             PrebootCards.row(state, exporting)
             PrebootCards.row(state, getString(R.string.oneios_logs_stop_share)) { OneiosLogsJob.stopShare() }
-        } else if (st?.staged == true) {
-            PrebootCards.row(state, getString(R.string.oneios_logs_share_bug), getString(R.string.oneios_logs_share_bug_line), chevron = true) {
-                OneiosLogsJob.shareBugReport(this, OneiosLogsActivity.header(this), OneiosLogsActivity.versions(this))
+        } else {
+            PrebootCards.row(state, getString(R.string.oneios_reporting_title), getString(R.string.oneios_reporting_summary), chevron = true) {
+                OneiosReporting.menu(this)
             }
         }
 
@@ -390,13 +405,11 @@ class OneiosActivity : EdgeToEdgeActivity() {
         }
         if (st?.image != null) item(M_SWITCHES, R.string.oneios_switches)
         item(M_CHECK, R.string.oneios_menu_check_again, enabled = idle)
-        if (st?.runtime != null) item(M_SUMS, R.string.oneios_tool_sums, enabled = idle)
         item(M_CHECKS, R.string.oneios_checks)
         item(M_LOGS, R.string.oneios_logs)
-        if (st?.image != null && st.runtime != null) item(M_KERNEL_CHECK, R.string.oneios_kernel_check, enabled = idle)
+        if (st?.image != null && st.runtime != null) item(M_COREFP, R.string.oneios_corefp, enabled = idle)
+        if (st?.image != null && st.runtime != null) item(M_PATCHES, R.string.oneios_patches_menu)
         if (st?.imageKernel?.hasFallback == true) item(M_KERNEL_RESTORE, R.string.oneios_kernel_restore, enabled = idle)
-        item(M_RUNTIME_OTHER, R.string.oneios_runtime_other, enabled = idle)
-        item(M_IMAGE_FILE, R.string.oneios_image_file, enabled = idle)
         if (st?.image != null && st.runtime != null) item(M_KERNELCACHE, R.string.oneios_kernel_kernelcache, enabled = idle)
         if (st?.staged == true) item(M_REMOVE, R.string.oneios_remove, enabled = idle && !st.sessionOpen)
         return true
@@ -406,13 +419,11 @@ class OneiosActivity : EdgeToEdgeActivity() {
         when (item.itemId) {
             M_SWITCHES -> startActivity(OneiosSwitchesActivity.intent(this))
             M_CHECK -> OneiosJob.refresh(this)
-            M_SUMS -> OneiosToolActivity.start(this, OneiosToolJob.Flow.SUMS)
             M_CHECKS -> startActivity(OneiosChecksActivity.intent(this))
             M_LOGS -> startActivity(OneiosLogsActivity.intent(this))
-            M_KERNEL_CHECK -> OneiosJob.checkKernel(this)
+            M_COREFP -> OneiosActions.confirmCorefp(this)
+            M_PATCHES -> startActivity(OneiosPatchesActivity.intent(this))
             M_KERNEL_RESTORE -> OneiosActions.confirmRestoreKernel(this)
-            M_RUNTIME_OTHER -> OneiosActions.askRuntimeOther(this, picker)
-            M_IMAGE_FILE -> picker.pick(OneiosKind.IMAGE)
             M_KERNELCACHE -> picker.pickKernelcache()
             M_REMOVE -> OneiosActions.confirmRemove(this)
             else -> return super.onOptionsItemSelected(item)
@@ -423,15 +434,13 @@ class OneiosActivity : EdgeToEdgeActivity() {
     companion object {
         private const val M_SWITCHES = 1
         private const val M_CHECK = 2
-        private const val M_SUMS = 3
         private const val M_CHECKS = 4
         private const val M_LOGS = 5
-        private const val M_KERNEL_CHECK = 6
         private const val M_KERNEL_RESTORE = 7
-        private const val M_RUNTIME_OTHER = 8
-        private const val M_IMAGE_FILE = 9
         private const val M_KERNELCACHE = 10
         private const val M_REMOVE = 11
+        private const val M_COREFP = 12
+        private const val M_PATCHES = 13
 
         fun intent(ctx: android.content.Context): Intent = Intent(ctx, OneiosActivity::class.java)
     }

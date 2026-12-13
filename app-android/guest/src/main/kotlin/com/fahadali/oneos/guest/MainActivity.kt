@@ -28,7 +28,8 @@ class MainActivity : AppCompatActivity() {
     private var confirm: AlertDialog? = null
     private var confirmReason: String? = null
     private val handler = Handler(Looper.getMainLooper())
-    private val noAnswer = Runnable { status.setText(R.string.status_no_answer) }
+    // The watcher deletes the request when it takes it; then the return is under way (it can take a few minutes).
+    private val noAnswer = Runnable { status.setText(if (ReturnRequest.pending(this)) R.string.status_no_answer else R.string.status_taken) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,7 +111,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         if (::back.isInitialized) {
             showState()
-            renderRuntime(GuestRuntime.State(error = "Reading guest runtime…"))
+            renderRuntime(GuestRuntime.State(error = getString(R.string.gm_main_reading)))
             GuestRuntime.refresh(this) { if (!isDestroyed) renderRuntime(it) }
         }
     }
@@ -122,25 +123,42 @@ class MainActivity : AppCompatActivity() {
         cards.row(apps, getString(R.string.bring_entry_title), getString(R.string.bring_entry_summary)) {
             startActivity(Intent(this, BringAppsActivity::class.java))
         }
+        soundEffectsCard(list)
         animLevelCard(list)
         fullLogsCard(list)
-        val root = cards.section(list, "Root", getColor(R.color.preboot_card))
-        cards.row(root, "Root status", if (state.root) "Active · OneOS guest runtime" else state.error ?: "Inactive")
-        cards.row(root, "Root permissions", "Manage access for apps in this guest") {
+        val root = cards.section(list, getString(R.string.gm_main_root), getColor(R.color.preboot_card))
+        cards.row(root, getString(R.string.gm_main_root_status), if (state.root) getString(R.string.gm_main_root_active) else state.error ?: getString(R.string.gm_main_inactive))
+        cards.row(root, getString(R.string.gm_main_root_permissions), getString(R.string.gm_main_root_permissions_hint)) {
             startActivity(Intent(this, GuestRootActivity::class.java))
         }.isEnabled = state.root
-        cards.row(root, "Manage guest modules", "Imports and switches apply on the next guest boot") {
+        cards.row(root, getString(R.string.gm_manage), getString(R.string.gm_main_modules_hint)) {
             startActivity(Intent(this, GuestModulesActivity::class.java))
         }.isEnabled = state.root
-        cards.row(root, "Restart guest", "Restart this guest and apply pending module changes") { GuestRestart.confirm(this) }
-        val xposed = cards.section(list, "Xposed", getColor(R.color.preboot_card))
-        cards.row(xposed, "Framework status", if (state.active) "${state.providerName} · Active" else if (state.provider != "none") "${state.providerName} · Not active" else "Inactive")
-        cards.row(xposed, "Open ${if(state.provider == "none") "framework manager" else state.providerName}", "Reopen the manager without its notification") {
+        cards.row(root, getString(R.string.gm_restart), getString(R.string.gm_main_restart_hint)) { GuestRestart.confirm(this) }
+        val xposed = cards.section(list, getString(R.string.gm_main_xposed), getColor(R.color.preboot_card))
+        cards.row(xposed, getString(R.string.gm_main_framework_status), if (state.active) getString(R.string.gm_main_provider_active, state.providerName) else if (state.provider != "none") getString(R.string.gm_main_provider_not_active, state.providerName) else getString(R.string.gm_main_inactive))
+        cards.row(xposed, getString(R.string.gm_main_open, if(state.provider == "none") getString(R.string.gm_main_framework_manager) else state.providerName), getString(R.string.gm_main_reopen_hint)) {
             GuestRuntime.work({ GuestRuntime.openFramework(this, state); state }) { next ->
-                if (!isDestroyed && next.error != null) AlertDialog.Builder(this).setTitle("Framework manager")
+                if (!isDestroyed && next.error != null) AlertDialog.Builder(this).setTitle(getString(R.string.gm_main_framework_manager_title))
                     .setMessage(next.error).setPositiveButton(android.R.string.ok,null).show()
             }
         }.isEnabled = state.active
+    }
+
+    /** Dolby Atmos, SoundBoosterPlus speaker balance & SoundAlive EQ settings card. */
+    private fun soundEffectsCard(list: android.widget.LinearLayout) {
+        val cfg = SoundEffectsConfig.read(this)
+        val dolbyLabel = if (cfg.dolbyEnable) {
+            getString(SoundEffectsConfig.dolbyProfileLabelRes(cfg.dolbyProfile))
+        } else {
+            getString(R.string.sound_off)
+        }
+        val eqLabel = getString(SoundEffectsConfig.presetLabelRes(cfg.eqPreset))
+        val cards = com.fahadali.oneos.shared.NativeCards
+        val sound = cards.section(list, getString(R.string.sound_section_title), getColor(R.color.preboot_card))
+        cards.row(sound, getString(R.string.sound_title), getString(R.string.sound_card_summary, dolbyLabel, eqLabel)) {
+            startActivity(Intent(this, SoundEffectsActivity::class.java))
+        }
     }
 
     /** ColorOS's lighter animation level (0.5.32): only where the session says which level is in effect. */

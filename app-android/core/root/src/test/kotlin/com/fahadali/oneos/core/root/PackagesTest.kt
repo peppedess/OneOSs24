@@ -33,6 +33,11 @@ class PackagesTest {
             // The checked-in guards.txt is the set's own file (same hash as in its list).
             assertEquals(s.id, ShaList.parse(list).entries["guards.txt"], Hashes.sha256(guards.readBytes()))
             assertEquals(s.id, emptyList<String>(), s.checkGuards(guards.readText(), list))
+            // The phone's checks read guards.txt with awk ($2 == name); 0.5.62-p18oneui8test2 refused every start
+            // because a comment's second word was "services_patched.jar". The scripts skip comments now, and no
+            // comment may read like a file line anyway.
+            val bare = guards.readLines().filter { it.startsWith("#") }.mapNotNull { it.split(Regex("\\s+")).getOrNull(1) }
+            assertEquals(s.id, emptyList<String>(), bare.filter { it in s.names })
         }
         // Never mixed: the N6 guards do not vouch for the X9U jars.
         val x9u = PackageSets.X9U_IN_1105_SULTRA
@@ -48,7 +53,10 @@ class PackagesTest {
     @Test
     fun buildPacksEachSetFromItsFolder() {
         val rows = Regex("""^\s+"([a-z0-9-]+)" to \(File\(repoRoot, "([^"]+)"\) to listOf\(([^)]*)\)\),?$""", RegexOption.MULTILINE)
-            .findAll(build).associate { m -> m.groupValues[1] to (m.groupValues[2] to Regex(""""([^"]+)"""").findAll(m.groupValues[3]).map { it.groupValues[1] }.toList()) }
+            .findAll(build).associate { m -> m.groupValues[1] to (m.groupValues[2] to Regex(""""([^"]+)"""").findAll(m.groupValues[3]).map { it.groupValues[1] }.toList()) } +
+            // testing-only sets the build adds under a flag: put("<id>", File(repoRoot, "<dir>") to listOf(...))
+            Regex("""put\("([a-z0-9-]+)", File\(repoRoot, "([^"]+)"\) to listOf\(([^)]*)\)\)""")
+                .findAll(build).associate { m -> m.groupValues[1] to (m.groupValues[2] to Regex(""""([^"]+)"""").findAll(m.groupValues[3]).map { it.groupValues[1] }.toList()) }
         assertEquals(PackageSets.ALL.map { it.id }, rows.keys.toList())
         for (s in PackageSets.ALL) {
             val (dir, left) = rows.getValue(s.id)
@@ -83,14 +91,11 @@ class PackagesTest {
         // The manager is built from :guest; it is deliberately absent in a clean
         // source checkout. Full APK assembly separately requires its real bytes.
         val generated = setOf("guest_manager.apk")
-        // The iOS 27 (OneiOS) session scripts are staged in their own stage by their own root
-        // script (OneiosRoot), not with a package set.
-        val oneios = OneiosRoot.SESSION_SCRIPTS.toSet()
-        assertEquals(setOf("oneios_switch.sh", "oneios_return.sh"), names.filter { it.startsWith("oneios") }.toSet())
-        assertEquals(oneios, names.filter { it.startsWith("oneios") }.toSet())
-        assertEquals((names - setOf("oneos_tunnel.sh", "7zz") - oneios) + generated, shipped.toSet())
+        // OneiOS session scripts (oneios_switch.sh, oneios_return.sh) ship inside OneiOS's runtime package
+        // (runtime/scripts/), not in switcher/assets/.
+        assertTrue(names.none { it.startsWith("oneios") })
+        assertEquals((names - setOf("oneos_tunnel.sh", "7zz")) + generated, shipped.toSet())
         val build = File(Shipped.appAssets, "../../../build.gradle.kts").readText()
-        for (n in oneios) assertTrue("app/build.gradle.kts does not ship $n", build.contains("\"$n\" to File(repoRoot, \"switcher/assets/$n\")"))
         for (n in shipped) assertTrue("app/build.gradle.kts does not ship $n", build.contains("\"$n\" to File(repoRoot, \"switcher/assets/$n\")"))
         assertTrue(build.contains("val switcherNotShipped = setOf(\"oneos_tunnel.sh\", \"7zz\")"))
     }

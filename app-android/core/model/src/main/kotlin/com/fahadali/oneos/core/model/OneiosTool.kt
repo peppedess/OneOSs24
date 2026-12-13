@@ -26,8 +26,91 @@ object OneiosTool {
         const val CPU = "cpu"
         const val LOG = "log"
         const val LOG_LIST = "log-list"
+        const val LOG_SUMMARY = "log-summary"
+        const val LOG_BUNDLE = "log-bundle"
+        const val REPORT_ATTEST = "report-attest"
+        const val TELEMETRY_SESSIONS = "telemetry-sessions"
         const val IOSLOG_BOOTS = "ioslog-boots"
         const val IOSLOG_SHOW = "ioslog-show"
+    }
+
+    /** Scope is chosen for this submission only. Exact older sessions never pull in current logs. */
+    sealed interface LogSelection {
+        data object Latest : LogSelection
+        data object All : LogSelection
+        data class Earlier(val id: String) : LogSelection {
+            init {
+                require(id.startsWith("xnuhost-") && OneiosLogs.validId(id))
+            }
+        }
+    }
+
+    /** Request for `oneios-tool serve log-bundle`: redacted zip streamed as base64 `b64` rows, with optional PoW challenge. */
+    fun logBundleRequest(
+        report: String? = null,
+        redact: Boolean = true,
+        maxBytes: Long? = null,
+        challenge: OneiosTrackerReport.Challenge? = null,
+        selection: LogSelection? = null,
+    ): Pair<String, Map<String, Any?>> = Cmd.LOG_BUNDLE to buildMap {
+        if (!report.isNullOrBlank()) put("report", report)
+        put("redact", redact)
+        // Older tools interpret this as a raw input limit for local exports.
+        put("max_bytes", maxBytes ?: if (challenge == null) Long.MAX_VALUE else OneiosTrackerReport.MAX_BUNDLE_BYTES)
+        if (selection != null) put("include_metrics", false)
+        when (selection) {
+            LogSelection.Latest -> if (challenge != null) {
+                put("history_scope", "latest")
+            } else {
+                put("include", listOf("xnuhost"))
+            }
+            LogSelection.All -> {
+                require(challenge != null) { "All-session tracker bundles require a challenge." }
+                put("history_scope", "all")
+            }
+            is LogSelection.Earlier -> put("include", listOf(OneiosLogs.path(selection.id)))
+            null -> Unit
+        }
+        if (challenge != null) {
+            put("challenge_nonce", challenge.nonce)
+            put("challenge_sig", challenge.sig)
+            put("challenge_expires", challenge.expiresAt)
+            put("challenge_difficulty", challenge.difficulty)
+        }
+    }
+
+    /** Request for `oneios-tool serve report-attest`: PoW attestation + session telemetry for text-only reports. */
+    fun reportAttestRequest(
+        challenge: OneiosTrackerReport.Challenge,
+        performanceSession: String? = null,
+        fingerprint: String? = null,
+        includeMetrics: Boolean? = null,
+    ): Pair<String, Map<String, Any?>> = Cmd.REPORT_ATTEST to buildMap {
+        put("challenge_nonce", challenge.nonce)
+        put("challenge_sig", challenge.sig)
+        put("challenge_expires", challenge.expiresAt)
+        put("challenge_difficulty", challenge.difficulty)
+        if (includeMetrics != null) put("include_metrics", includeMetrics)
+        if (performanceSession != null) {
+            put("session_id", performanceSession)
+            put("performance_only", true)
+            if (fingerprint != null) put("session_fingerprint", fingerprint)
+        }
+    }
+
+    data class TelemetrySession(val id: String, val runtimeVersion: String?, val fingerprint: String?)
+
+    /** Accept only the runtime's own assigned slot names, never arbitrary paths. */
+    fun telemetrySessions(raw: Map<String, Any?>): List<TelemetrySession>? {
+        val sessions = raw["sessions"] as? List<*> ?: return null
+        return sessions.take(32).mapNotNull { entry ->
+            val row = entry as? Map<*, *> ?: return@mapNotNull null
+            val id = (row["id"] as? String)?.takeIf { it == "session" || it.matches(Regex("""logs/xnuhost-[0-9]{1,20}\.log""")) }
+                ?: return@mapNotNull null
+            val version = OneiosTelemetryCharts.validVersion(row["runtime_version"])
+            val fingerprint = (row["fingerprint"] as? String)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+            TelemetrySession(id, version, fingerprint)
+        }.distinctBy { it.id }
     }
 
     /**
@@ -83,20 +166,29 @@ object OneiosTool {
     /**
      * The `prelink` request that builds the phone's kernel (docs/oneios.md, "Kernel updates"): for the staged
      * runtime's kernel at [xnuPath] (its runtime.json's `kernel.path`, or the `kernels[]` entry's of the staged set's
-     * build), with the pairing files of [kb] (`kb`, or `kb-24B156` for iOS 27.2.1), every path under [stage] (the
-     * tool refuses anything outside it). No `reference` (the phone has none), no `keep_work`, no record commits.
+     * build), with Apple's decoded kernelcache in [kb] (`kb`, or `kb-24B156` for iOS 27.2.1) and the pairing files
+     * bundled inside the staged runtime at [runtimeKbPath] (`lib/kb/24A446`, `lib/kb/24B156`). Every path stays under
+     * [stage]. No `reference` (the phone has none), no `keep_work`, no record commits.
      */
-    fun prelinkRequest(xnuPath: String, stage: String, kb: String = KB): Pair<String, Map<String, Any?>> = Cmd.PRELINK to mapOf(
-        "kernel" to "$stage/runtime/$xnuPath",
-        "kernelcache" to "$stage/$kb/kernelcache.macho",
-        "profile" to "$stage/$kb/profile.toml",
-        "reviewed" to "$stage/$kb/reviewed.json",
-        "more_reviewed" to listOf("$stage/$kb/lead.json", "$stage/$kb/user.json"),
-        "pairs" to "$stage/$kb/pairs.json",
-        "stubs" to "$stage/$kb/stubs.json",
-        "xnuprelink" to "$stage/$kb/match",
-        "out" to "$stage/make-kernel/out",
-    )
+    fun prelinkRequest(
+        xnuPath: String,
+        stage: String,
+        kb: String = KB,
+        runtimeKbPath: String = "lib/kb/${if (kb.startsWith("kb-")) kb.removePrefix("kb-") else OneiosImageChoice.IOS_27.build}",
+    ): Pair<String, Map<String, Any?>> {
+        val rt = "$stage/runtime/$runtimeKbPath"
+        return Cmd.PRELINK to mapOf(
+            "kernel" to "$stage/runtime/$xnuPath",
+            "kernelcache" to "$stage/$kb/kernelcache.macho",
+            "profile" to "$rt/profile.toml",
+            "reviewed" to "$rt/reviewed.json",
+            "more_reviewed" to listOf("$rt/lead.json", "$rt/user.json"),
+            "pairs" to "$rt/pairs.json",
+            "stubs" to "$rt/stubs.json",
+            "xnuprelink" to "$rt/match",
+            "out" to "$stage/make-kernel/out",
+        )
+    }
 
     /**
      * Make iOS image's work folder (stage-relative; the tool's `make-image` `work`): `make/inputs/` holds the fetched
@@ -200,9 +292,9 @@ object OneiosTool {
 
         data class Ok(override val id: String, val cmd: String?, val seconds: Double?, val text: String?, override val raw: Map<String, Any?>) : Event()
 
-        data class Refused(override val id: String, val cmd: String?, val code: String?, val text: String, override val raw: Map<String, Any?>) : Event()
+        data class Refused(override val id: String, val cmd: String?, val code: String?, val text: String, override val raw: Map<String, Any?>, val plainTitle: String? = null, val plainLine: String? = null) : Event()
 
-        data class Failed(override val id: String, val cmd: String?, val code: String?, val text: String, override val raw: Map<String, Any?>) : Event()
+        data class Failed(override val id: String, val cmd: String?, val code: String?, val text: String, override val raw: Map<String, Any?>, val plainTitle: String? = null, val plainLine: String? = null) : Event()
 
         data class Cancelled(override val id: String, val cmd: String?, val by: String?, val removed: Long?, val text: String?, override val raw: Map<String, Any?>) : Event()
 
@@ -272,8 +364,8 @@ object OneiosTool {
             "resumed" -> Event.Paused(id, false, s("by"), s("text"), raw)
             "net" -> Event.Net(id, s("state"), (raw["next"] as? Number)?.let { Math.round(it.toDouble()) } ?: n("retry_in"), s("text"), raw)
             "ok" -> Event.Ok(id, s("cmd"), (raw["seconds"] as? Number)?.toDouble(), s("text"), raw)
-            "refused" -> Event.Refused(id, s("cmd"), s("code"), s("text") ?: "refused (${s("code") ?: "no reason"})", raw)
-            "failed" -> Event.Failed(id, s("cmd"), s("code"), s("text") ?: "failed (${s("code") ?: "no reason"})", raw)
+            "refused" -> Event.Refused(id, s("cmd"), s("code"), s("text") ?: "refused (${s("code") ?: "no reason"})", raw, s("plain_title"), s("plain_line"))
+            "failed" -> Event.Failed(id, s("cmd"), s("code"), s("text") ?: "failed (${s("code") ?: "no reason"})", raw, s("plain_title"), s("plain_line"))
             "cancelled" -> Event.Cancelled(id, s("cmd"), s("by"), n("removed"), s("text"), raw)
             else -> Event.Other(ev, raw)
         }
@@ -366,22 +458,22 @@ data class OneiosImageChoice(
     /** "iOS 27.2.1 (24B156)". */
     val title: String get() = "iOS $version ($build)"
 
-    /** The list's line: [title] and what is known of it, "iOS 27.0.1 (24A446), tested" first. */
+    /** The list's line: [title] and what is known of it, "iOS 27.2.1 (24B156), recommended" first. */
     val label: String get() = NOTES[build]?.let { "$title, $it" } ?: title
 
     companion object {
-        /** iOS 27.0.1 (24A446), iPhone18,2: every phone but the A56, exactly as before ([OneiosTool.IPSW_PROFILE]). */
+        /** iOS 27.0.1 (24A446), iPhone18,2: older iOS 27 build (kept as secondary fallback; [OneiosTool.IPSW_PROFILE]). */
         val IOS_27 = OneiosImageChoice(
             OneiosTool.IPSW_PROFILE, "27.0.1", "24A446", OneiosTool.MAKE_IMAGE_DOWNLOAD_BYTES, OneiosTool.MAKE_IMAGE_ROOM_BYTES,
         )
 
         /**
-         * iOS 27.2.1 (24B156), iPhone18,2, the build Apple signs now (OneiOS's `profiles/ios-27.2.1-iPhone18,2.toml`,
+         * iOS 27.2.1 (24B156), iPhone18,2, the latest iOS 27 build (OneiOS's `profiles/ios-27.2.1-iPhone18,2.toml`,
          * in the runtime as `lib/profiles/ios-27.2.1-iPhone18-2.toml`): its 13 members are 11,718,249,424 bytes (10.91
          * GiB), its `need_gib` is 32 (both AEA files beside their decrypted images); with the seed's tree and tar, the
          * kernel's work and kernel.kc beside it, as for [IOS_27] (30 + 4 GiB), about 36 GiB. Its kernel.kc is the
-         * runtime's 24B156 kernel (`runtime.json`'s `kernels[]`) with the app's `kb-24B156` pairing files. Not booted
-         * on a phone yet: offered second, after [IOS_27], until a phone boot of it passes.
+         * runtime's 24B156 kernel (`runtime.json`'s `kernels[]`) with the runtime's `lib/kb/24B156` pairing files.
+         * Offered first and recommended on every supported iOS 27 phone.
          */
         val IOS_27_2 = OneiosImageChoice(
             OneiosTool.IPSW_PROFILE_27_2, "27.2.1", "24B156", 11_718_249_424L, 36L shl 30,
@@ -398,29 +490,31 @@ data class OneiosImageChoice(
         )
 
         /**
-         * The iOS 27 builds not booted on a phone yet: offered after the tested one, with "new: not booted yet" and a
-         * line in the confirm. Moves out once a phone boot of it passes (then the order and the notes change; nothing
-         * else blocks it).
+         * The iOS 27 builds not booted on a phone yet: empty now that both 27.2.1 (24B156) and 27.0.1 (24A446) have
+         * booted on hardware.
          */
-        val NOT_BOOTED: Set<String> = setOf(IOS_27_2.build)
+        val NOT_BOOTED: Set<String> = emptySet()
 
-        /** What the list says of each build beside its name ([label]): 27.0.1 stays the tested one until 27.2.1 boots. */
+        /** What the list says of each build beside its name ([label]): latest iOS 27.2.1 (24B156) is recommended. */
         val NOTES: Map<String, String> = mapOf(
-            IOS_27.build to "tested",
-            IOS_27_2.build to "new: not booted yet",
+            IOS_27_2.build to "recommended",
+            IOS_27.build to "older",
         )
 
-        /** The iOS 27 builds of iPhone18,2 a set can be made of, the recommended (tested) one first. */
-        val IOS_27_BUILDS: List<OneiosImageChoice> = listOf(IOS_27, IOS_27_2)
+        /** The iOS 27 builds of iPhone18,2 a set can be made of, the latest recommended build first. */
+        val IOS_27_BUILDS: List<OneiosImageChoice> = listOf(IOS_27_2, IOS_27)
 
         /**
-         * What Make iOS image offers on a phone, the recommended one first: the Galaxy A56 only iOS 16.5; every other
-         * phone (or none known) iOS 27.0.1 (24A446), tested, then iOS 27.2.1 (24B156), not booted yet.
+         * What Make iOS image offers on a phone, the recommended one first: the supported Galaxy A35, A55 and A56 only iOS 16.5; every other
+         * phone (or none known) iOS 27.2.1 (24B156), recommended, then iOS 27.0.1 (24A446), older.
          */
         fun choicesOf(profile: PhoneProfile?): List<OneiosImageChoice> =
-            if (profile?.id == Profiles.ID_A56) listOf(IOS_16_5_A56) else IOS_27_BUILDS
+            when (profile?.id) {
+                Profiles.ID_A55, Profiles.ID_A56, Profiles.ID_A35 -> listOf(IOS_16_5_A56)
+                else -> IOS_27_BUILDS
+            }
 
-        /** The phone's recommended choice ([choicesOf]'s first): iOS 16.5 on the A56, iOS 27.0.1 everywhere else, as before. */
+        /** The phone's recommended choice ([choicesOf]'s first): iOS 16.5 on the supported A35, A55 and A56, iOS 27.2.1 everywhere else. */
         fun of(profile: PhoneProfile?): OneiosImageChoice = choicesOf(profile).first()
 
         /** The phone's choice of [build] (the user's pick); the recommended one when it offers no such build. */
@@ -494,6 +588,9 @@ data class OneiosToolFlow(
     val text: String? = null,
     /** A refusal's or failure's code (`space`, `session`, `heat`, `mismatch`, `not-ported`, ...). */
     val code: String? = null,
+    /** Plain-English title/line supplied by `oneios-tool serve` on `refused`/`failed` events, if present. */
+    val plainTitle: String? = null,
+    val plainLine: String? = null,
     val result: Map<String, Any?>? = null,
 ) {
     enum class End { OK, REFUSED, FAILED, CANCELLED, LOST }
@@ -539,8 +636,8 @@ data class OneiosToolFlow(
                 else -> "$d $unit"
             }
             val items = if (itemsDone != null && itemsTotal != null) "$itemsDone of $itemsTotal files" else null
-            val speed = rate?.takeIf { bytes }?.let { ByteMeter.speed(it) }
-            val left = eta?.let { ByteMeter.left(it.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
+            val speed = rate?.takeIf { bytes }?.let { TransferMeter.speed(it) }
+            val left = eta?.let { TransferMeter.left(it.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
             return listOfNotNull(amount, items, speed, left).joinToString(" · ")
         }
 
@@ -563,8 +660,8 @@ data class OneiosToolFlow(
         is OneiosTool.Event.Line -> copy(lines = (lines + e.text).takeLast(MAX_LINES))
         is OneiosTool.Event.Row -> copy(rows = (rows + e.raw).takeLast(MAX_ROWS))
         is OneiosTool.Event.Ok -> copy(end = End.OK, text = e.text, result = e.raw, eta = null, paused = null, held = false, netWaiting = null, netRetryIn = null)
-        is OneiosTool.Event.Refused -> copy(end = End.REFUSED, text = e.text, code = e.code, eta = null, paused = null, held = false, netWaiting = null, netRetryIn = null)
-        is OneiosTool.Event.Failed -> copy(end = End.FAILED, text = e.text, code = e.code, eta = null, paused = null, held = false, netWaiting = null, netRetryIn = null)
+        is OneiosTool.Event.Refused -> copy(end = End.REFUSED, text = e.text, code = e.code, plainTitle = e.plainTitle, plainLine = e.plainLine, eta = null, paused = null, held = false, netWaiting = null, netRetryIn = null)
+        is OneiosTool.Event.Failed -> copy(end = End.FAILED, text = e.text, code = e.code, plainTitle = e.plainTitle, plainLine = e.plainLine, eta = null, paused = null, held = false, netWaiting = null, netRetryIn = null)
         is OneiosTool.Event.Cancelled -> copy(end = End.CANCELLED, text = e.text, code = e.by, eta = null, paused = null, held = false, netWaiting = null, netRetryIn = null)
         else -> this
     }

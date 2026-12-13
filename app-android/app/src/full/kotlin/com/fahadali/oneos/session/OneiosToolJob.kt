@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.SystemClock
-import com.fahadali.oneos.BuildConfig
 import com.fahadali.oneos.core.model.OneiosImageChoice
 import com.fahadali.oneos.core.model.OneiosKb
 import com.fahadali.oneos.core.model.OneiosManifests
@@ -20,7 +19,6 @@ import com.fahadali.oneos.core.root.OneiosRoot
 import com.fahadali.oneos.core.root.OneiosStatus
 import com.fahadali.oneos.core.root.OneiosToolPause
 import com.fahadali.oneos.core.root.OneiosToolSession
-import com.fahadali.oneos.core.root.RootReply
 import com.fahadali.oneos.core.root.RootShell
 
 /**
@@ -205,10 +203,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
                 return
             }
             update(state.copy(stepDetail = "Starting oneios-tool…"))
-            val s = OneiosToolSession(
-                OneiosRoot.launcher(OneiosRoot.Verb.TOOL, listOf(flow.mode), BuildConfig.ONEIOS_ROOT_SHA256, BuildConfig.ONEIOS_ROOT_BYTES),
-                backstop = { root(app, OneiosRoot.Verb.UNTOOL, emptyList(), 60_000) },
-            )
+            val s = OneiosRootRunner.openToolSession(flow.mode, backstop = { root(app, OneiosRoot.Verb.UNTOOL, emptyList(), 60_000) })
             session = s
             try {
                 if (stop) return problem("stopped")
@@ -318,9 +313,9 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
     private fun kernelUpdate(app: Context, st: OneiosStatus): OneiosKernelUpdate? {
         val build = OneiosImageChoice.kernelBuildOf(st.image?.build ?: OneiosImageChoice.IOS_27.build)
         val kb = try {
-            OneiosJob.kbInputs(app, build)
+            OneiosJob.kbInputs(st, build)
         } catch (e: Exception) {
-            problem(e.message ?: "the app's kernel-build inputs cannot be read: reinstall OneOS")
+            problem(e.message ?: "the staged runtime has no kernel-build pairing files: update the runtime first")
             return null
         }
         val kernel = OneiosJob.stagedKernel(app, st, build)
@@ -329,13 +324,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
             problem("this OneOS knows no IPSW profile for $build, whose kernelcache the update fetches: update OneOS")
             return null
         }
-        val assets = try {
-            OneiosJob.kbAssets(app, kb)
-        } catch (e: java.io.IOException) {
-            problem("the app's ${OneiosImageChoice.kbDirOf(build)}/ files cannot be read (${e.message}): reinstall OneOS")
-            return null
-        }
-        return OneiosKernelUpdate(S, kb, kernel!!.path, assets, OneiosImageChoice.kbDirOf(build), profile)
+        return OneiosKernelUpdate(S, kb, kernel!!.path, OneiosImageChoice.kbDirOf(build), profile)
     }
 
     /**
@@ -378,7 +367,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
             is OneiosKernelUpdate.Outcome.Stopped -> {
                 update(state.copy(
                     refusals = state.refusals + listOfNotNull(o.step, o.code, o.text).joinToString(": "),
-                    plain = OneiosPlain.kernelUpdate(o.step, o.end, o.code, o.text, o.cleaned),
+                    plain = OneiosPlain.kernelUpdate(o.step, o.end, o.code, o.text, o.cleaned, o.plainTitle, o.plainLine),
                     lastResult = emptyMap(), kernelPhase = null,
                 ))
                 o.end != OneiosToolFlow.End.LOST
@@ -390,33 +379,13 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
      * Make iOS image ([OneiosMakeImage] decides the order): root's steps on their own `su`, the latest runtime by
      * [OneiosJob.stageLatestForMakeImage] (no tool session is open then), each tool request shown as any flow's.
      * [first] is the status [work] read (it installed this build's root script); [build] the user's pick
-     * ([OneiosImageChoice.of] the phone's profile and it: iOS 27.0.1 when none). Returns false when the tool went
+     * ([OneiosImageChoice.of] the phone's profile and it: iOS 27.2.1 when none). Returns false when the tool went
      * away in a request (the flow stays remembered; its next run goes on from the fetched parts).
      */
     private fun runMake(app: Context, first: OneiosStatus, build: String?): Boolean {
         // The image this phone makes: the user's pick of the phone's choices (iOS 27.0.1 or 27.2.1; iOS 16.5 on the
         // Galaxy A56, untested there).
         val image = OneiosImageChoice.of(OneiosJob.phoneProfile(app), build)
-        val kb = try {
-            OneiosJob.kbInputs(app, image.kernelBuild)
-        } catch (e: OneiosJob.NoKb) {
-            val text = e.message ?: OneiosJob.noKbFor(image.kernelBuild)
-            update(state.copy(
-                refusals = state.refusals + listOf(OneiosMakeImage.STEP_KBINPUT, OneiosMakeImage.CODE_NO_KB, text).joinToString(": "),
-                plain = OneiosPlain.makeImage(OneiosMakeImage.STEP_KBINPUT, OneiosToolFlow.End.REFUSED, OneiosMakeImage.CODE_NO_KB, text),
-                starting = false,
-            ))
-            return true
-        } catch (e: Exception) {
-            problem(e.message ?: "the app's kernel-build inputs cannot be read: reinstall OneOS")
-            return true
-        }
-        val assets = try {
-            OneiosJob.kbAssets(app, kb)
-        } catch (e: java.io.IOException) {
-            problem("the app's ${image.kb}/ files cannot be read (${e.message}): reinstall OneOS")
-            return true
-        }
         var cached: OneiosStatus? = first
         var watch: (() -> Unit)? = null
         var n = 0
@@ -443,10 +412,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
                 rootReply(app, verb, args, 10 * 60_000L, data).first
 
             override fun openTool(): Result<List<String>> {
-                val s = OneiosToolSession(
-                    OneiosRoot.launcher(OneiosRoot.Verb.TOOL, listOf(Flow.MAKE_IMAGE.mode), BuildConfig.ONEIOS_ROOT_SHA256, BuildConfig.ONEIOS_ROOT_BYTES),
-                    backstop = { root(app, OneiosRoot.Verb.UNTOOL, emptyList(), 60_000) },
-                )
+                val s = OneiosRootRunner.openToolSession(Flow.MAKE_IMAGE.mode, backstop = { root(app, OneiosRoot.Verb.UNTOOL, emptyList(), 60_000) })
                 session = s
                 if (stop) return Result.failure(java.io.IOException("stopped"))
                 return when (val st = s.start()) {
@@ -482,7 +448,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
             override val stopped: Boolean get() = stop
         }
         try {
-            return when (val o = OneiosMakeImage(S, kb, assets, image).run(io)) {
+            return when (val o = OneiosMakeImage(S, image).run(io)) {
                 is OneiosMakeImage.Outcome.Staged -> {
                     update(state.copy(
                         results = state.results + "iOS ${o.version} (${o.build}) is staged: ${o.files} files${o.bytes?.let { ", ${Units.bytes(it)}" }.orEmpty()}.",
@@ -496,7 +462,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
                 is OneiosMakeImage.Outcome.Stopped -> {
                     update(state.copy(
                         refusals = state.refusals + listOfNotNull(o.step, o.code, o.text).joinToString(": "),
-                        plain = OneiosPlain.makeImage(o.step, o.end, o.code, o.text, o.need, o.free),
+                        plain = OneiosPlain.makeImage(o.step, o.end, o.code, o.text, o.need, o.free, o.plainTitle, o.plainLine),
                         makePhase = null,
                     ))
                     o.end != OneiosToolFlow.End.LOST
@@ -563,17 +529,11 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
 
     /** [root], and the verb's `@@RESULT` lines (`status`'s). [data]: the verb's stdin (`kbinput`). */
     private fun rootReply(app: Context, verb: OneiosRoot.Verb, args: List<String>, limitMs: Long, data: ByteArray? = null): Pair<String?, List<String>> = try {
-        val command = OneiosRoot.launcher(verb, args, BuildConfig.ONEIOS_ROOT_SHA256, BuildConfig.ONEIOS_ROOT_BYTES)
-        val input = when (verb.stdin) {
-            OneiosRoot.Stdin.SCRIPT -> OneiosJob.rootScript(app).let { script -> RootShell.Feed { it.write(script) } }
-            OneiosRoot.Stdin.DATA -> requireNotNull(data) { "${verb.word} needs its data" }.let { bytes -> RootShell.Feed { it.write(bytes) } }
-            OneiosRoot.Stdin.NONE -> null
-        }
-        val reply = RootReply()
-        val end = RootShell(command).run(input, { reply.accept(it) }, { limitMs }, limitMs)
-        val why = if (end.exitCode == 0 && reply.ok != null && end.error == null) null
-        else end.error ?: reply.problem(end.exitCode) ?: "no answer from root"
-        why to reply.results.toList()
+        val a = OneiosRootRunner.run(
+            app = app, verb = verb, args = args, limitMs = limitMs,
+            stdin = data?.let { bytes -> RootShell.Feed { it.write(bytes) } },
+        )
+        (if (a.ok) null else a.problem) to a.reply.results.toList()
     } catch (e: Exception) {
         (e.message ?: e.javaClass.simpleName) to emptyList()
     }

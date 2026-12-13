@@ -16,7 +16,10 @@ where each file is named by its SHA-256. This script:
      SHA-256 (0.4.65: GitHub's downloads were down for hours on 11-08 and every phone fell on the
      Drive copies, which ran out the same day; SourceForge has no daily limit; the app tries it
      right after GitHub);
-  6. writes packages/remote.txt: "<sha256> gh:<tag>,sf,<drive id>,<drive id>,..." for every set file,
+  6. uploads the files the Hugging Face dataset HF_REPO lacks to its folder files/, named by their SHA-256
+     (0.5.57: a fast CDN with no daily limit; the app tries it for every set file by its hash, so
+     remote.txt does not name it);
+  7. writes packages/remote.txt: "<sha256> gh:<tag>,sf,<drive id>,<drive id>,..." for every set file,
      sorted, the OneOS/files id first among the Drive ones, and packages/sizes.txt ("<sha256> <bytes>").
 The folder OneOS is shared by link, so its files are readable without a Google account.
 Not on GitHub: the sets hold OEM binaries (Samsung Camera, ColorOS and Xiaomi jars).
@@ -46,6 +49,9 @@ GH_REPO = "fahadalijaved/OneOS-files"
 # app side, so turning it on only changes remote.txt.
 GH_ENABLED = True
 GH_TAG = "sets-1"
+# 0.5.41: sets-1 is full (950 assets). Files already in an earlier tag stay there (remote.txt names each
+# file's own tag); new files go to the last tag of this list.
+GH_TAGS = ["sets-1", "sets-2"]
 GH_MAX_ASSETS = 950
 RCLONE = os.environ.get("RCLONE", os.path.expanduser("~/bin/rclone"))
 # SourceForge (0.4.65): the upload key the owner added for the image mirror (sourceforge-mirror notes).
@@ -56,6 +62,11 @@ SF_ENABLED = True
 SF_REMOTE_FILE = os.path.expanduser("~/.oneos-sourceforge-remote")
 SF_REMOTE = open(SF_REMOTE_FILE).read().strip() if os.path.isfile(SF_REMOTE_FILE) else None
 SF_URL = "https://downloads.sourceforge.net/project/oneos-mirror/files/"
+# Hugging Face (0.5.57): the public dataset the app downloads from (DownloadSources.hfSetUrl). The write token and
+# the huggingface_hub venv live outside the repository (~/.oneos-hf-token, ~/.venv-hf); without them the step is left out.
+HF_REPO = "fahadalijaved/OneOS-mirror"
+HF_TOKEN_FILE = os.path.expanduser("~/.oneos-hf-token")
+HF_PYTHON = os.path.expanduser("~/.venv-hf/bin/python")
 SHA_LINE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9._+-]*)$")
 
 
@@ -78,6 +89,8 @@ def rclone(*args):
 def sets():
     text = open(GRADLE).read()
     found = re.findall(r'"([a-z0-9-]+)" to \(File\(repoRoot, "([^"]+)"\)', text)
+    # testing-only sets added under a flag: put("<id>", File(repoRoot, "<dir>") to ...) (0.5.58 evox-a16)
+    found += re.findall(r'put\("([a-z0-9-]+)", File\(repoRoot, "([^"]+)"\)', text)
     if not found:
         sys.exit("no packageSets in build.gradle.kts")
     return found
@@ -154,10 +167,14 @@ def main():
             sf = "sf,"
         else:
             print(f"no {SF_REMOTE_FILE}: SourceForge left out of remote.txt")
+    if os.path.isfile(HF_TOKEN_FILE) and os.access(HF_PYTHON, os.X_OK):
+        hf_upload(want)
+    else:
+        print(f"no {HF_TOKEN_FILE} or {HF_PYTHON}: Hugging Face left out")
     if GH_ENABLED:
-        github_upload(want)
-        lines = [f"{s} gh:{GH_TAG},{sf}{','.join(ids[s])}" for s in sorted(want)]
-        head = f"the {GH_REPO} release {GH_TAG}, {'SourceForge oneos-mirror files/, ' if sf else ''}then Drive ids"
+        where = github_upload(want)
+        lines = [f"{s} gh:{where[s]},{sf}{','.join(ids[s])}" for s in sorted(want)]
+        head = f"the {GH_REPO} release named on each line ({', '.join(GH_TAGS)}), {'SourceForge oneos-mirror files/, ' if sf else ''}then Drive ids"
     else:
         lines = [f"{s} {','.join(ids[s])}" for s in sorted(want)]
         head = "Drive ids"
@@ -181,9 +198,10 @@ def gh(*args, check=True):
     return r
 
 
-def github_assets():
-    """name -> size of every asset of GH_TAG, or None when the release does not exist yet."""
-    r = gh("release", "view", GH_TAG, "--repo", GH_REPO, "--json", "assets", check=False)
+def github_assets(tag=None):
+    """name -> size of every asset of the tag, or None when the release does not exist yet."""
+    tag = tag or GH_TAG
+    r = gh("release", "view", tag, "--repo", GH_REPO, "--json", "assets", check=False)
     if r.returncode != 0:
         if "release not found" in r.stderr.lower():
             return None
@@ -192,30 +210,41 @@ def github_assets():
 
 
 def github_upload(want):
-    have = github_assets()
+    """Uploads what no tag has yet to the last tag of GH_TAGS; returns sha -> the tag that holds it."""
+    where = {}
+    for tag in GH_TAGS:
+        have = github_assets(tag) or {}
+        for s in want:
+            if s not in where and have.get(s) == os.path.getsize(want[s]):
+                where[s] = tag
+    tag = GH_TAGS[-1]
+    have = github_assets(tag)
     if have is None:
-        gh("release", "create", GH_TAG, "--repo", GH_REPO, "--title", f"OneOS set files ({GH_TAG})", "--latest=false",
+        gh("release", "create", tag, "--repo", GH_REPO, "--title", f"OneOS set files ({tag})", "--latest=false",
            "--notes", "Files the OneOS app downloads and checks by SHA-256 (each asset is named by it). "
                       "Not for manual download: the app picks what a phone's system needs.")
         have = {}
-    need = sorted(s for s in want if have.get(s) != os.path.getsize(want[s]))
+    need = sorted(s for s in want if s not in where)
     bad = [s for s in need if s in have]
     if bad:
-        sys.exit(f"{GH_REPO} {GH_TAG}: {len(bad)} assets of another size, e.g. {bad[0]}: delete them by hand")
+        sys.exit(f"{GH_REPO} {tag}: {len(bad)} assets of another size, e.g. {bad[0]}: delete them by hand")
     if len(have) + len(need) > GH_MAX_ASSETS:
-        sys.exit(f"{GH_REPO} {GH_TAG} would hold {len(have) + len(need)} assets: start the next tag (GH_TAG)")
+        sys.exit(f"{GH_REPO} {tag} would hold {len(have) + len(need)} assets: add the next tag to GH_TAGS")
     if need:
         size = sum(os.path.getsize(want[s]) for s in need)
-        print(f"{GH_REPO} {GH_TAG}: uploading {len(need)} files ({size / 1e9:.2f} GB)")
+        print(f"{GH_REPO} {tag}: uploading {len(need)} files ({size / 1e9:.2f} GB)")
         with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, "out")) as tmp:
             for s in need:
                 os.link(want[s], os.path.join(tmp, s))
             for i in range(0, len(need), 10):
-                gh("release", "upload", GH_TAG, *[os.path.join(tmp, s) for s in need[i:i + 10]], "--repo", GH_REPO)
-        have = github_assets() or {}
-    short = [s for s in want if have.get(s) != os.path.getsize(want[s])]
+                gh("release", "upload", tag, *[os.path.join(tmp, s) for s in need[i:i + 10]], "--repo", GH_REPO)
+        have = github_assets(tag) or {}
+    short = [s for s in need if have.get(s) != os.path.getsize(want[s])]
     if short:
-        sys.exit(f"{GH_REPO} {GH_TAG}: {len(short)} files missing after the upload, e.g. {short[0]}")
+        sys.exit(f"{GH_REPO} {tag}: {len(short)} files missing after the upload, e.g. {short[0]}")
+    for s in need:
+        where[s] = tag
+    return where
 
 
 def sf_files():
@@ -243,6 +272,46 @@ def sf_upload(want):
     short = [s for s in want if have.get(s) != os.path.getsize(want[s])]
     if short:
         sys.exit(f"SourceForge: {len(short)} files missing or of another size after the upload, e.g. {short[0]}")
+
+
+# Runs in ~/.venv-hf: lists files/ in the dataset, uploads what is missing in batches of up to ~1.5 GB (one commit
+# each), then lists again. stdin: {"token_file", "repo", "files": {sha256: path}}; prints "missing <n>" at the end.
+HF_HELPER = r"""
+import json, os, sys
+from huggingface_hub import HfApi, CommitOperationAdd
+a = json.load(sys.stdin)
+api = HfApi(token=open(a["token_file"]).read().strip())
+have = {p[len("files/"):] for p in api.list_repo_files(a["repo"], repo_type="dataset") if p.startswith("files/")}
+need = sorted(s for s in a["files"] if s not in have)
+print(f"Hugging Face {a['repo']} files/: uploading {len(need)} files", flush=True)
+batch, size = [], 0
+def flush():
+    global batch, size
+    if batch:
+        api.create_commit(a["repo"], repo_type="dataset", operations=batch, commit_message=f"Set files ({len(batch)})")
+    batch, size = [], 0
+for s in need:
+    p = a["files"][s]
+    if size + os.path.getsize(p) > 1_500_000_000:
+        flush()
+    batch.append(CommitOperationAdd(path_in_repo="files/" + s, path_or_fileobj=p))
+    size += os.path.getsize(p)
+flush()
+have = {p[len("files/"):] for p in api.list_repo_files(a["repo"], repo_type="dataset") if p.startswith("files/")}
+print("missing", sum(1 for s in a["files"] if s not in have))
+"""
+
+
+def hf_upload(want):
+    files = {s: os.path.realpath(p) for s, p in want.items()}
+    env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1", HF_XET_CHUNK_CACHE_SIZE_BYTES="0")
+    r = subprocess.run([HF_PYTHON, "-I", "-c", HF_HELPER], input=json.dumps({"token_file": HF_TOKEN_FILE, "repo": HF_REPO, "files": files}),
+                       capture_output=True, text=True, env=env)
+    out = r.stdout.strip().splitlines()
+    for line in out[:-1]:
+        print(line)
+    if r.returncode != 0 or not out or out[-1] != "missing 0":
+        sys.exit(f"Hugging Face upload failed: {(r.stderr or r.stdout).strip()[-400:]}")
 
 
 def folder_exists(folder):
