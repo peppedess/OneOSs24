@@ -53,7 +53,7 @@ jobs:
           add-to-path: false
 
       - name: Rust per aarch64-linux-android
-        run: rustup target add aarch64-linux-android
+        run: rustup target add aarch64-linux-android aarch64-unknown-none
 
       - name: Test gpu3d_amdgpu (host)
         working-directory: oneios/runtime
