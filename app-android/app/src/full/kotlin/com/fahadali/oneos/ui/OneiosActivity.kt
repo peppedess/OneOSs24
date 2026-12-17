@@ -10,13 +10,15 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.widget.NestedScrollView
 import com.fahadali.oneos.BuildConfig
 import com.fahadali.oneos.R
-import com.fahadali.oneos.core.model.OneiosFix
-import com.fahadali.oneos.core.model.OneiosKind
+import com.fahadali.oneos.core.model.Level
+import com.fahadali.oneos.core.model.OneiosEngine
+import com.fahadali.oneos.core.model.OneiosFailure
+import com.fahadali.oneos.core.model.OneiosMessage
+import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.core.model.OneiosUpdates
 import com.fahadali.oneos.core.root.OneiosFlow
@@ -24,6 +26,7 @@ import com.fahadali.oneos.core.root.OneiosSteps
 import com.fahadali.oneos.session.AppUpdater
 import com.fahadali.oneos.session.OneiosAuto
 import com.fahadali.oneos.session.OneiosConfJob
+import com.fahadali.oneos.session.OneiosIkernelPrefs
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosLogsJob
 import com.fahadali.oneos.session.OneiosToolJob
@@ -47,6 +50,8 @@ class OneiosActivity : EdgeToEdgeActivity() {
     private var unsubscribe: (() -> Unit)? = null
     private var started = false
     private var telemetryPrompt: AlertDialog? = null
+    private var ikernelPrompt: AlertDialog? = null
+    private var whatsNewPrompt: AlertDialog? = null
 
     /** The checklist's rows by step, rebound in place for a byte count (rebuilt only when the page's shape changes). */
     private val rows = HashMap<OneiosSteps.Id, View>()
@@ -64,7 +69,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         override fun run() {
             if (isDestroyed) return
             val s = OneiosJob.state
-            val checkBusy = s.job == OneiosFlow.Job.CHECK || s.waitingFor != null
+            val checkBusy = s.job == OneiosFlow.Job.CHECK || s.job == OneiosFlow.Job.REPAIR_IKERNEL || s.job == OneiosFlow.Job.UPDATE_IKERNEL || s.waitingFor != null
             val toolBusy = OneiosToolJob.state.busy
             if (!checkBusy && !toolBusy) return
             if (checkBusy) busyRow?.summary = busyLine(s)
@@ -98,7 +103,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         shape = null
         val a = OneiosJob.observe { render() }
         val b = OneiosToolJob.observe { render() }
-        val c = OneiosConfJob.observeBy({ it.writing }) { render() }
+        val c = OneiosConfJob.observeBy({ listOf(it.busy, it.lastOp, it.problem) }) { render() }
         val d = UpdateCheck.observe { render() }
         val e = AppUpdater.observe { render() }
         val f = OneiosLogsJob.observe { render() }
@@ -114,12 +119,22 @@ class OneiosActivity : EdgeToEdgeActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) offerTelemetryConsent()
+        if (hasFocus) offerPrompts()
     }
 
-    private fun offerTelemetryConsent() {
-        if (started && telemetryPrompt?.isShowing != true) {
-            telemetryPrompt = OneiosReporting.offerTelemetryConsent(this)
+    private fun offerPrompts() {
+        if (!started || isFinishing || isDestroyed) return
+        if (telemetryPrompt?.isShowing == true || ikernelPrompt?.isShowing == true || whatsNewPrompt?.isShowing == true) return
+        if (OneiosJob.takeNativeBootPrompt()) {
+            OneiosSwitchConfirm.show(this, afterUpdate = true)
+            return
+        }
+        telemetryPrompt = OneiosReporting.offerTelemetryConsent(this)
+        if (telemetryPrompt?.isShowing == true) return
+        ikernelPrompt = OneiosIkernelPromptDialog.offerIfEligible(this)
+        if (ikernelPrompt?.isShowing == true) return
+        if (AppUpdater.shouldShowWhatsNew(this)) {
+            whatsNewPrompt = AppUpdateDialog.showWhatsNew(this, UpdateCheck.installedReleaseNotes(this), isPostUpgrade = true)
         }
     }
 
@@ -127,6 +142,10 @@ class OneiosActivity : EdgeToEdgeActivity() {
         started = false
         telemetryPrompt?.dismiss()
         telemetryPrompt = null
+        ikernelPrompt?.dismiss()
+        ikernelPrompt = null
+        whatsNewPrompt?.dismiss()
+        whatsNewPrompt = null
         ticker.removeCallbacks(tick)
         ticker.removeCallbacks(returnRecheck)
         unsubscribe?.invoke()
@@ -142,16 +161,10 @@ class OneiosActivity : EdgeToEdgeActivity() {
     private fun render() {
         if (isDestroyed) return
         val logsState = OneiosLogsJob.state
-        logsState.shared?.let { shared ->
-            OneiosLogsJob.taken()
-            OneiosLogsActivity.share(this, shared)
-        }
-        logsState.shareProblem?.let {
-            OneiosLogsJob.taken()
-            Toast.makeText(this, getString(R.string.oneios_logs_share_failed, it), Toast.LENGTH_LONG).show()
-        }
+        OneiosLogsActivity.showShareResult(this, logsState)
         val s = OneiosJob.state
-        if (hasWindowFocus()) offerTelemetryConsent()
+        if (started) OneiosIkernelPromptDialog.applyPendingIfReady(this)
+        if (hasWindowFocus()) offerPrompts()
         val t = OneiosToolJob.state
         val input = OneiosStepRow.input(this)
         val steps = OneiosSteps.of(input)
@@ -163,7 +176,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
         val avail = OneiosUpdates.of(st?.runtime?.version, UpdateCheck.latestRuntime(this), kernelDue, BuildConfig.VERSION_CODE, UpdateCheck.app)
         // A long copy or a tool flow keeps the screen on, as Setting up does.
         if (s.copying || t.busy) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        toolbar.setTitle(OneiosSystem.shortName(st?.image?.version))
+        toolbar.setTitle(OneiosSystem.shortName(st?.bootVersion))
         toolbar.expandedSubtitle = subtitle(s, steps)
 
         // The page's shape: everything but the numbers of a running step. Only a change of it rebuilds the rows, so a
@@ -171,8 +184,9 @@ class OneiosActivity : EdgeToEdgeActivity() {
         val newShape = listOf(
             steps.steps.map { listOf(it.state, it.line, it.reason, it.cancel, it.log, it.progress == null) }, steps.next,
             st, s.job, s.waitingFor != null, s.offered, s.failure, s.last, s.flow.problem, t.busy, t.builtKc,
-            OneiosConfJob.state.writing, OneiosJob.kernelCheckLine(this), input.expectedKernel,
-            avail, AppUpdater.state.phase, logsState.exporting,
+            s.failureAt, s.addonIssue, OneiosConfJob.state.busy, OneiosConfJob.state.lastOp, OneiosConfJob.state.problem,
+            OneiosJob.kernelCheckLine(this), input.expectedKernel,
+            avail, AppUpdater.state.phase, AppUpdater.snoozedKey(this), OneiosIkernelPrefs.pendingIkernel(this), logsState.exporting,
         )
         if (newShape != shape) {
             shape = newShape
@@ -215,15 +229,23 @@ class OneiosActivity : EdgeToEdgeActivity() {
 
         // On this phone: the one place for the phone's iOS state, and what stops the switch with its fix.
         val state = PrebootCards.section(column, getString(R.string.oneios_page_state))
-        if (s.job == OneiosFlow.Job.CHECK || (s.job == null && s.waitingFor != null)) {
-            busyRow = PrebootCards.row(state, getString(if (s.job == null) R.string.oneios_waiting_title else R.string.oneios_running_check), busyLine(s))
+        if (s.job == OneiosFlow.Job.CHECK || s.job == OneiosFlow.Job.REPAIR_IKERNEL || s.job == OneiosFlow.Job.UPDATE_IKERNEL || (s.job == null && s.waitingFor != null)) {
+            busyRow = PrebootCards.row(state, s.job?.let { OneiosActions.runningTitle(this, it) } ?: getString(R.string.oneios_waiting_title), busyLine(s))
                 as dev.oneuiproject.oneui.widget.CardItemView
             ticker.postDelayed(tick, 1000)
             if (s.job == OneiosFlow.Job.CHECK) PrebootCards.row(state, getString(R.string.oneios_stop), getString(R.string.oneios_check_stop_line)) { OneiosJob.cancel() }
         } else if (toolBusy) {
             ticker.postDelayed(tick, 1000)
         }
-        if (avail.any && idle && !toolBusy && st?.sessionOpen != true && !AppUpdater.state.busy) {
+        if (idle && !toolBusy && st?.canUpdateNative == true && !AppUpdater.state.busy && !OneiosConfJob.state.busy) {
+            val runtime = if (st.nativeBuild == "runtime") getString(R.string.oneios_update_ikernel_runtime) + "\n" else ""
+            PrebootCards.row(
+                state, getString(R.string.oneios_update_ikernel),
+                runtime + getString(R.string.oneios_update_ikernel_about), chevron = true,
+            ) { OneiosJob.updateIkernel(this) }
+        }
+        val showUpdateRow = avail.any && (avail.needsPage || AppUpdater.shouldShowBanner(this, UpdateCheck.app))
+        if (showUpdateRow && idle && !toolBusy && st?.sessionOpen != true && !AppUpdater.state.busy) {
             val summary = avail.parts.joinToString(" · ") + "\n" + getString(R.string.oneios_update_available_tap)
             PrebootCards.row(state, getString(R.string.oneios_update_available_title), summary, chevron = true) {
                 when {
@@ -234,19 +256,54 @@ class OneiosActivity : EdgeToEdgeActivity() {
             }
         }
         val problem = flow.problem
-        when {
-            s.offered == false -> PrebootCards.row(state, getString(R.string.oneios_not_this_phone_title), getString(R.string.oneios_not_this_phone))
-            problem != null && s.job == null && !problem.isNextStep ->
-                PrebootCards.row(state, problem.title, problem.line, chevron = problem.fix != OneiosFix.NONE, enabled = idle) {
-                    OneiosActions.run(this, OneiosFlow.Next.of(problem.fix), picker)
-                }
-            flow.ready && s.job == null -> PrebootCards.row(state, getString(R.string.oneios_ready), getString(R.string.oneios_ready_line))
+        if (s.offered == false) PrebootCards.row(state, getString(R.string.oneios_not_this_phone_title), getString(R.string.oneios_not_this_phone))
+        if (idle && problem != null && (!problem.isNextStep || s.failed)) {
+            OneiosErrors.row(this, state, OneiosErrors.root(this, s, problem), fix(problem))
+        } else if (flow.ready && idle && s.offered != false) {
+            PrebootCards.row(state, getString(R.string.oneios_ready), getString(R.string.oneios_ready_line))
+        }
+        if (idle && s.addonIssue != null) {
+            val issue = OneiosFailure(getString(R.string.oneios_error_addons), s.addonIssue, getString(R.string.oneios_error_addons_hint))
+            OneiosErrors.row(this, state, issue, OneiosErrors.Action(getString(R.string.oneios_patches_menu)) {
+                startActivity(OneiosPatchesActivity.intent(this))
+            })
         }
         // This phone: only when it is not the one OneiOS is tested on (the Galaxy A56), or root refused it.
         val phone = flow.row(OneiosFlow.Step.PHONE)
         if (phone.mark == OneiosFlow.Mark.FAILED || phone.line?.contains("untested") == true) PrebootCards.row(state, getString(R.string.oneios_page_phone), phone.line)
         PrebootCards.row(state, getString(R.string.oneios_page_runtime), flow.runtimeLine ?: getString(R.string.oneios_page_none))
-        PrebootCards.row(state, getString(R.string.oneios_page_image), flow.imageLine ?: getString(R.string.oneios_page_none))
+        if (st?.runtime != null) {
+            val engineCanChange = idle && !toolBusy && !st.sessionOpen && !st.sessionReturning && !OneiosConfJob.state.busy
+            OneiosConfJob.state.takeIf { it.lastOp == "engine" && !it.busy }?.problem?.let { why ->
+                val issue = OneiosFailure(getString(R.string.oneios_error_engine), why, getString(R.string.oneios_error_engine_hint))
+                OneiosErrors.row(this, state, issue, if (!engineCanChange) null else OneiosErrors.Action(getString(R.string.oneios_engine_title)) {
+                    OneiosActions.askEngine(this, st.engine)
+                })
+            }
+            PrebootCards.row(
+                state,
+                getString(R.string.oneios_engine_title),
+                OneiosActions.engineSummary(this, st.engine, st.ikernelReady),
+                chevron = true,
+                enabled = engineCanChange,
+            ) { OneiosActions.askEngine(this, st.engine) }
+            if (st.image != null) {
+                PrebootCards.row(
+                    state,
+                    getString(R.string.oneios_hardware_options),
+                    getString(R.string.oneios_hardware_options_line),
+                    chevron = true,
+                ) { startActivity(OneiosSwitchesActivity.intent(this)) }
+            }
+        }
+        if (st?.nativeUpdated == true) {
+            PrebootCards.row(
+                state, getString(R.string.oneios_native_image),
+                getString(R.string.oneios_native_current) + "\n" + getString(R.string.oneios_updated_setup),
+            )
+        }
+        val imageLabel = if (st?.nativeUpdated == true) R.string.oneios_hosted_image else R.string.oneios_page_image
+        PrebootCards.row(state, getString(imageLabel), flow.imageLine ?: getString(R.string.oneios_page_none))
         if (st?.runtime != null && st.image != null) {
             val image = st.imageKernel?.buildId ?: getString(R.string.oneios_kernel_kc_unknown)
             val runtime = expectedKernel ?: st.runtimeKernel?.buildId ?: getString(R.string.oneios_kernel_kc_none)
@@ -257,9 +314,25 @@ class OneiosActivity : EdgeToEdgeActivity() {
             ).joinToString("\n")
             PrebootCards.row(state, getString(R.string.oneios_page_kernel), line)
         }
-        if (st?.image != null) PrebootCards.row(state, getString(R.string.oneios_page_data), flow.dataLine ?: getString(R.string.environment_unknown))
+        if (st?.engine == OneiosEngine.IKERNEL) {
+            val stopped = !st.sessionOpen && !st.sessionReturning
+            PrebootCards.row(
+                state, getString(R.string.oneios_storage_title),
+                getString(if (stopped) R.string.oneios_storage_summary else R.string.oneios_storage_stopped),
+                chevron = true, enabled = stopped && idle && !toolBusy && !OneiosConfJob.state.busy,
+            ) { OneiosStorageDialog().show(supportFragmentManager, "oneios-storage") }
+        } else if (st?.image != null) {
+            PrebootCards.row(state, getString(R.string.oneios_page_data), flow.dataLine ?: getString(R.string.environment_unknown))
+        }
         // Last session: how it came back; it opens the session logs (no step of their own).
-        OneiosFlow.lastReturn(st)?.let { PrebootCards.row(state, getString(R.string.oneios_page_last), it.title + "\n" + it.line, chevron = true) { startActivity(OneiosLogsActivity.intent(this)) } }
+        OneiosFlow.lastReturn(st)?.let {
+            if (it.level == Level.WARN) {
+                val issue = OneiosFailure(getString(R.string.oneios_page_last), it.title, getString(R.string.oneios_error_return_hint), st?.lastReturnDetail ?: it.line)
+                OneiosErrors.row(this, state, issue, fix(it))
+            } else {
+                PrebootCards.row(state, getString(R.string.oneios_page_last), it.title + "\n" + it.line, chevron = true) { startActivity(OneiosLogsActivity.intent(this)) }
+            }
+        }
         // Guided reports preview text before sharing. A diagnostic ZIP is always a separate choice.
         val exporting = OneiosLogsJob.state.exporting
         if (exporting != null) {
@@ -273,11 +346,11 @@ class OneiosActivity : EdgeToEdgeActivity() {
 
         // Steps: the one checklist.
         val card = PrebootCards.section(column, getString(R.string.oneios_page_steps))
-        for (step in steps.steps) rows[step.id] = OneiosStepRow.add(card, step, title(step.id, st?.image?.version), tap(step, idle), cancel(step), log(step))
+        for (step in steps.steps) rows[step.id] = OneiosStepRow.add(card, step, title(step.id, st?.image?.version), tap(step, idle), cancel(step), log(step), copyError(step))
     }
 
     private fun bindStep(v: View, step: OneiosSteps.Step) =
-        OneiosStepRow.bind(v, step, title(step.id, OneiosJob.state.status?.image?.version), tap(step, !OneiosJob.state.busy), cancel(step), log(step))
+        OneiosStepRow.bind(v, step, title(step.id, OneiosJob.state.status?.image?.version), tap(step, !OneiosJob.state.busy), cancel(step), log(step), copyError(step))
 
     /** A step's name on the page and on the button: the docs' words. */
     private fun title(id: OneiosSteps.Id, @Suppress("UNUSED_PARAMETER") version: String?): String = id.title
@@ -341,15 +414,42 @@ class OneiosActivity : EdgeToEdgeActivity() {
         null -> null
         OneiosSteps.Log.TOOL -> { { startActivity(OneiosToolActivity.intent(this)) } }
         OneiosSteps.Log.SESSION -> { { startActivity(OneiosLogsActivity.intent(this)) } }
-        OneiosSteps.Log.ROOT -> { { rootAnswer() } }
+        OneiosSteps.Log.ROOT -> { { OneiosErrors.show(this, stepError(step)) } }
     }
 
-    /** Show log of a root job: root's (or the app's) whole words, which the step's one line puts plainly. */
-    private fun rootAnswer() {
+    private fun fix(problem: OneiosMessage): OneiosErrors.Action? {
+        val label = problem.fixLabel ?: return null
+        val next = OneiosFlow.Next.of(problem.fix)
+        if (next != OneiosFlow.Next.SESSION_LOGS && (OneiosToolJob.state.busy || OneiosJob.state.busy)) return null
+        if (next == OneiosFlow.Next.CHECK_AGAIN && !OneiosConfJob.state.busy) {
+            val status = OneiosJob.state.status
+            if (status?.sessionOpen != true && status?.sessionReturning != true) {
+                OneiosPlain.editableLine(problem.detail)?.let { line ->
+                    return OneiosErrors.Action(getString(R.string.oneios_switches_edit)) {
+                        startActivity(OneiosConfEditActivity.intent(this, line))
+                    }
+                }
+            }
+        }
+        return OneiosErrors.Action(label) { OneiosActions.run(this, next, picker) }
+    }
+
+    private fun copyError(step: OneiosSteps.Step): (() -> Unit)? =
+        if (step.state != OneiosSteps.State.FAILED) null else { { OneiosErrors.copy(this, stepError(step)) } }
+
+    private fun stepError(step: OneiosSteps.Step): OneiosFailure {
         val s = OneiosJob.state
-        val text = listOfNotNull(s.failure, s.flow.problem?.detail?.takeIf { it.isNotBlank() }, s.status?.notReady).distinct().joinToString("\n\n")
-            .ifBlank { getString(R.string.environment_unknown) }
-        OneiosScreens.textDialog(this, getString(R.string.oneios_page_root_answer), text)
+        if (step.log == OneiosSteps.Log.TOOL) OneiosErrors.tool(step.id.title, OneiosToolJob.state)?.let { return it }
+        if (step.log == OneiosSteps.Log.ROOT) {
+            val failedHere = when (step.id) {
+                OneiosSteps.Id.RUNTIME -> s.last == OneiosFlow.Job.DOWNLOAD_RUNTIME || s.last == OneiosFlow.Job.IMPORT_RUNTIME
+                OneiosSteps.Id.IMAGE -> s.last == OneiosFlow.Job.IMPORT_IMAGE
+                OneiosSteps.Id.KERNEL -> s.last == OneiosFlow.Job.FINISH_KERNEL || s.last == OneiosFlow.Job.RESTORE_KERNEL
+            }
+            if (failedHere && s.failure != null) s.flow.problem?.let { return OneiosErrors.root(this, s, it) }
+            s.status?.notReady?.let { return OneiosFailure.of(step.id.title, OneiosPlain.refused(it)) }
+        }
+        return OneiosFailure(step.id.title, step.line.orEmpty(), step.reason ?: getString(R.string.oneios_error_check))
     }
 
     /** The one primary button: the next step's action, Show details while a tool flow runs, or the flow's fix. */
@@ -376,7 +476,10 @@ class OneiosActivity : EdgeToEdgeActivity() {
             flowNext == OneiosFlow.Next.NOT_THIS_PHONE -> set(b, getString(R.string.catalog_not_available), enabled = false)
             // The switch is a button, no step (the owner, 2026-11-25): root's last check passed. It asks first and shows
             // the way back before One UI closes (OneiosSwitchConfirm), as before.
-            flowNext == OneiosFlow.Next.SWITCH -> set(b, switchLabel(s.status?.image?.version)) { OneiosSwitchConfirm.show(this) }
+            flowNext == OneiosFlow.Next.SWITCH -> {
+                val label = if (s.status?.nativeUpdated == true) getString(R.string.oneios_switch_updated) else switchLabel(s.status?.bootVersion)
+                set(b, label) { OneiosSwitchConfirm.show(this) }
+            }
             else -> {
                 val go = if (OneiosActions.label(this, flowNext) == null) OneiosFlow.Next.CHECK_AGAIN else flowNext
                 set(b, OneiosActions.label(this, go).orEmpty()) { OneiosActions.run(this, go, picker) }
@@ -446,7 +549,7 @@ class OneiosActivity : EdgeToEdgeActivity() {
     }
 }
 
-/** What the iOS screens of the redesign share: the app bar, a text dialog. */
+/** Common OneiOS app bar. */
 internal object OneiosScreens {
     fun setUp(a: EdgeToEdgeActivity, toolbar: ToolbarLayout, title: CharSequence) {
         toolbar.setTitle(title)
@@ -458,17 +561,4 @@ internal object OneiosScreens {
         }
     }
 
-    /** A dialog with [text] selectable in monospace (root's or the tool's own words). */
-    fun textDialog(a: android.app.Activity, title: CharSequence, text: CharSequence) {
-        val view = android.widget.TextView(a).apply {
-            setTextIsSelectable(true)
-            typeface = android.graphics.Typeface.MONOSPACE
-            textSize = 13f
-            val p = PrebootCards.dp(this, 20)
-            setPadding(p, p / 2, p, 0)
-            setText(text)
-        }
-        val scroll = android.widget.ScrollView(a).apply { addView(view) }
-        AlertDialog.Builder(a).setTitle(title).setView(scroll).setPositiveButton(android.R.string.ok, null).show()
-    }
 }

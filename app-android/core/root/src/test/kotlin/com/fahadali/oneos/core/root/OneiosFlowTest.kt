@@ -63,8 +63,12 @@ class OneiosFlowTest {
                 .replace(Regex("""\$\{f##\*/\}"""), "os.img")
                 .replace(Regex("""\$\{to%/\*\}"""), "/data/local/tmp/oneios")
                 .replace(Regex("""\$\{([A-Za-z_0-9]+)(:-[^}]*)?\}""")) { samples[it.groupValues[1]] ?: "x" }
-            for (kind in listOf("runtime", "image")) {
-                out += t.replace("\$kind", kind).replace(Regex("""\$([A-Za-z_][A-Za-z_0-9]*|[0-9])""")) { samples[it.groupValues[1]] ?: "x" }
+            // ikernel_bins_ok reports the actual path for both missing and mismatched executables.
+            val variants = if ("\$ik_bin" in t) {
+                listOf("bin/ikernel", "bin/ikernel-gpuhost").map { t.replace("\$ik_bin", it) }
+            } else listOf(t)
+            for (variant in variants) for (kind in listOf("runtime", "image")) {
+                out += variant.replace("\$kind", kind).replace(Regex("""\$([A-Za-z_][A-Za-z_0-9]*|[0-9])""")) { samples[it.groupValues[1]] ?: "x" }
             }
         }
         return out.distinct()
@@ -246,6 +250,93 @@ class OneiosFlowTest {
         val offline = flow(none, last = OneiosFlow.Job.DOWNLOAD_RUNTIME, failure = "No connection to GitHub (timeout).")
         assertEquals(OneiosFlow.Mark.FAILED, offline.mark(OneiosFlow.Step.RUNTIME))
         assertEquals(OneiosFlow.Next.DOWNLOAD_RUNTIME, offline.next)
+    }
+
+    @Test
+    fun nativeUpdateCanRefreshOldRuntimeAndNeverReplacesTheHostedImage() {
+        val update = OneiosNativeUpdate()
+        val old = status("stage present", runtime, "image 1 27.2.1 24B156 12345", "engine ikernel 1 1", "native runtime", "ready 1")
+        val eligible = old.copy(nativeBuild = "24B156")
+        val installed = old.copy(nativeBuild = "24C69")
+        val steps = mutableListOf<String>()
+        val install = {
+            steps += "install"
+            listOf("native 24C69")
+        }
+        assertTrue(old.canUpdateNative)
+        assertTrue(eligible.canUpdateNative)
+        assertFalse(old.copy(sessionOpen = true).canUpdateNative)
+        assertFalse(old.copy(checking = true).canUpdateNative)
+        assertFalse(old.copy(ikernelGpuHostAvailable = false).canUpdateNative)
+        assertFalse(installed.canUpdateNative)
+        assertEquals("27.3", installed.bootVersion)
+        assertEquals("24B156", installed.image?.build)
+        assertEquals("27.2.1", installed.copy(engine = com.fahadali.oneos.core.model.OneiosEngine.XNU).bootVersion)
+        assertNull(status("native 24C69", "native 24B156").nativeBuild)
+        assertNull(status("native unknown").nativeBuild)
+        assertTrue(runCatching { update.install(old, { old }, install) }.isFailure)
+        assertTrue(runCatching { update.install(eligible, { error("unneeded") }, { emptyList() }) }.isFailure)
+        update.install(old, { steps += it; eligible }, install)
+        assertEquals(listOf("0.1.6", "install"), steps)
+        update.install(old, { installed }, install)
+        assertEquals(listOf("0.1.6", "install"), steps)
+        assertTrue(runCatching { update.install(old, { eligible.copy(sessionOpen = true) }, install) }.isFailure)
+    }
+
+    @Test
+    fun bootOfferNeedsSuccessfulUpdateAndAnIndependentReadyStatusAndAppearsOnce() {
+        val update = OneiosNativeUpdate()
+        val job = OneiosFlow.Job.UPDATE_IKERNEL
+        val st = status("stage present", runtime, "image 1 27.2.1 24B156 12345", "engine ikernel 1 1", "native 24C69", "ready 1")
+        assertTrue(flow(st, last = job).ready)
+        assertFalse(flow(st, last = job, failure = "failed").ready)
+        assertEquals(OneiosFlow.Next.WAIT, flow(st, running = job).next)
+        update.completed(OneiosFlow.Job.CHECK, true, st)
+        assertFalse(update.takePrompt(st, true))
+        update.completed(job, false, st)
+        assertFalse(update.takePrompt(st, true))
+        for (bad in listOf(null, st.copy(ready = false), st.copy(nativeBuild = "24B156"), st.copy(sessionOpen = true))) {
+            update.completed(job, true, bad)
+            assertFalse(update.takePrompt(st, true))
+        }
+        update.completed(job, true, st)
+        assertFalse(update.takePrompt(st, false))
+        update.completed(OneiosFlow.Job.CHECK, true, st)
+        assertTrue(update.takePrompt(st, true))
+        assertFalse(update.takePrompt(st, true))
+    }
+
+    @Test
+    fun incompleteNativeRootOffersARealRepairAndKeepsAnyFailure() {
+        val why = "incomplete iKernel root /data/local/tmp/oneios/ikernel-root: dyld_shared_cache_arm64e missing"
+        fun native(session: String, ready: String) = status(
+            "stage present", runtime, "image 1 27.2.1 24B156 12345", "engine ikernel 1 1", session, ready,
+        )
+        val st = native("session none never", "ready 0 $why")
+        val v = flow(st)
+        assertEquals(OneiosFlow.Next.REPAIR_IKERNEL, v.next)
+        assertEquals("Repair iKernel", v.problem!!.fixLabel)
+        assertEquals(why, v.problem!!.detail)
+        val missing = native("session none never", "ready 0 iKernel root is still missing after preparation")
+        assertEquals(OneiosFlow.Next.RUNTIME_ENGINE, flow(missing).next)
+        val job = OneiosFlow.Job.REPAIR_IKERNEL
+        val busy = flow(st, running = job)
+        assertEquals(OneiosFlow.Next.WAIT, busy.next)
+        assertEquals(OneiosFlow.Mark.RUNNING, busy.mark(OneiosFlow.Step.READY))
+        assertEquals(OneiosFlow.Next.BACK_TO_ONE_UI, flow(native("session open running", "ready 0 $why")).next)
+
+        val ready = native("session none never", "ready 1")
+        val refusal = "iKernel repair (restore): $why. This repair restores the dyld cache only"
+        val failed = flow(ready, last = job, failure = refusal)
+        assertFalse(failed.ready)
+        assertEquals(OneiosFlow.Mark.FAILED, failed.mark(OneiosFlow.Step.READY))
+        assertEquals(OneiosFlow.Next.RUNTIME_ENGINE, failed.next)
+        assertEquals(refusal, failed.problem!!.detail)
+        val old = flow(st, last = job, failure = "iKernel repair (restore): error: unexpected argument '--repair' found")
+        assertEquals(OneiosFlow.Next.GET_RUNTIME, old.next)
+        val lowSpace = flow(st, last = job, failure = "iKernel repair (restore): iKernel needs 10 GiB free on /data (7 GiB available)")
+        assertEquals("Not enough space for iKernel", lowSpace.problem!!.title)
+        assertEquals(OneiosFlow.Next.SWITCH, flow(ready, last = job).next)
     }
 
     @Test

@@ -79,16 +79,30 @@ object OneiosTrackerReport {
         metricsJson: String? = null,
         attestationJson: String? = null,
     ): Payload {
-        val appVer = "${versions.appName} (${versions.appCode})".trim().let { clip(it, MAX_FIELD) }
+        val report = metricsJson == null
+        val appVer = if (report) "OneOS ${versions.appName} (versionCode ${versions.appCode})"
+            else "${versions.appName} (${versions.appCode})".trim()
         val rt = buildString {
-            append(versions.runtimeVersion ?: "not staged")
-            if (versions.imageVersion != null) {
-                append(" / iOS ").append(versions.imageVersion)
-                if (versions.imageBuild != null) append(" (").append(versions.imageBuild).append(')')
+            if (report) {
+                append("Current: ").append(versions.runtimeLabel).append(" / ").append(versions.imageLabel)
+                versions.engine?.let { append(" / ").append(it) }
+                versions.sessionAbi?.let { append(" / ABI ").append(it) }
+            } else {
+                // Telemetry uses a session's version and never attributes installed kernels to it.
+                append(versions.runtimeVersion ?: "not staged")
             }
-            val k = versions.imageKernel?.takeIf { it.isNotBlank() } ?: versions.runtimeKernel?.takeIf { it.isNotBlank() }
-            if (k != null) append(" / k:").append(k.take(16))
         }.let { clip(it, MAX_FIELD) }
+        // The tracker caps individual fields at 120 characters. Keep both full build IDs
+        // on separate allowlisted lines, including for reports without a log attachment.
+        val details = buildList {
+            if (report) {
+                versions.imageKernel?.let { add("current-image-kernel=$it") }
+                versions.runtimeKernel?.let { add("current-runtime-kernel=$it") }
+                versions.hostKernel?.let { add("android-kernel=$it") }
+                versions.androidSdk?.let { add("android-api=$it") }
+            }
+            addAll(settings)
+        }
         val model = buildString {
             append(versions.phoneModel.trim())
             val dev = versions.phoneDevice.trim()
@@ -109,11 +123,11 @@ object OneiosTrackerReport {
             works = clip(works.trim(), MAX_TEXT),
             broken = clip(broken.trim(), MAX_TEXT),
             changed = clip(changed.trim(), MAX_TEXT),
-            appVersion = appVer,
+            appVersion = clip(appVer, MAX_FIELD),
             runtimeVersion = rt,
             deviceModel = model,
             deviceSlug = deviceSlug?.trim()?.takeIf { it.isNotEmpty() }?.let { clip(it, 64) },
-            settings = settings.take(64).map { clip(it, 120) },
+            settings = details.take(64).map { clip(it, MAX_FIELD) },
             redactions = redactions.filter { (k, v) -> k.isNotEmpty() && k.length <= 40 && v >= 0 },
             metricsJson = metricsJson?.takeIf { it.isNotBlank() },
             attestationJson = attestationJson?.takeIf { it.isNotBlank() },
@@ -164,6 +178,7 @@ object OneiosTrackerReport {
     }
 
     fun jsonBody(payload: Payload): ByteArray {
+        require(OneiosReportDraft.hasProblem(payload.broken)) { "Describe what’s broken." }
         val parts = mutableListOf<String>()
         fun addStr(key: String, value: String) {
             if (value.isNotEmpty()) parts.add("\"$key\":${jsonQuote(value)}")
@@ -239,6 +254,7 @@ object OneiosTrackerReport {
 
     /** What the tracker stored for one session: its row id, and whether it already had these exact metrics. */
     data class TelemetrySent(val sessionId: Int, val duplicate: Boolean)
+    class TelemetryHttpError(val status: Int, message: String) : IllegalStateException(message)
 
     /**
      * True when `oneios-tool serve report-attest`'s metrics describe a session worth sending: it ran
@@ -285,7 +301,7 @@ object OneiosTrackerReport {
     fun parseTelemetryResponse(statusCode: Int, body: String): Result<TelemetrySent> {
         val root = runCatching { JsonRead.parse(body) as? Map<*, *> }.getOrNull()
         if (statusCode != 200 && statusCode != 201) {
-            return Result.failure(IllegalStateException(httpError(statusCode, body)))
+            return Result.failure(TelemetryHttpError(statusCode, httpError(statusCode, body)))
         }
         val session = root?.get("session") as? Map<*, *>
             ?: return Result.failure(IllegalStateException("Tracker response did not include the session."))

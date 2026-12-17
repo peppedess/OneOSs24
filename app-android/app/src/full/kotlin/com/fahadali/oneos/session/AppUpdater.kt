@@ -10,6 +10,8 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import com.fahadali.oneos.BuildConfig
 import com.fahadali.oneos.core.model.AppUpdate
+import com.fahadali.oneos.core.model.AppUpdatePolicy
+import com.fahadali.oneos.core.model.OneiosFailure
 import com.fahadali.oneos.core.model.SuState
 import com.fahadali.oneos.core.root.RootScript
 import com.fahadali.oneos.core.root.SuProbe
@@ -42,11 +44,14 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
         val update: AppUpdate? = null,
         val percent: Int = 0,
         val message: String? = null,
+        val failedStep: Int = if (update == null) R.string.settings_check_updates_title else R.string.oneios_error_update_install,
     ) {
         val busy: Boolean get() = phase == Phase.CHECKING || phase == Phase.DOWNLOADING || phase == Phase.INSTALLING
     }
 
     private const val PREFS = "oneos-update"
+    private const val KEY_SNOOZED = "snoozed_release"
+    private const val KEY_LAST_SEEN_CODE = "last_seen_version_code"
     private const val APK = "OneOS.apk"
     private const val ROOT_PROBE_MS = 15_000L
     private val NO_ROOT get() = AppText.get(R.string.job_update_no_root)
@@ -56,6 +61,54 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
 
     /** Android installer's confirmation for the update handed to it without root ([Phase.CONFIRM]). */
     @Volatile private var confirmIntent: Intent? = null
+
+    private fun prefs(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Records the initial versionCode baseline on a fresh install without triggering a post-upgrade What's New dialog. */
+    fun initVersionTracking(ctx: Context) {
+        val p = prefs(ctx)
+        if (p.getInt(KEY_LAST_SEEN_CODE, 0) <= 0) {
+            p.edit().putInt(KEY_LAST_SEEN_CODE, BuildConfig.VERSION_CODE).apply()
+        }
+    }
+
+    fun lastSeenVersionCode(ctx: Context): Int = prefs(ctx).getInt(KEY_LAST_SEEN_CODE, BuildConfig.VERSION_CODE)
+
+    fun markWhatsNewSeen(ctx: Context) {
+        prefs(ctx).edit().putInt(KEY_LAST_SEEN_CODE, BuildConfig.VERSION_CODE).apply()
+    }
+
+    fun shouldShowWhatsNew(ctx: Context): Boolean {
+        val notes = UpdateCheck.installedReleaseNotes(ctx)
+        val hasAvailableUpdate = state.update?.newerThan(BuildConfig.VERSION_CODE) == true
+        return AppUpdatePolicy.shouldShowWhatsNewAfterUpgrade(
+            currentCode = BuildConfig.VERSION_CODE,
+            lastSeenCode = lastSeenVersionCode(ctx),
+            changelogBody = notes?.body,
+            hasAvailableUpdate = hasAvailableUpdate,
+            busy = state.busy,
+        )
+    }
+
+    /** Snoozes update banners/prompts for [update]'s release tag ("Later"). Manual checks still offer it. */
+    fun snooze(ctx: Context, update: AppUpdate) {
+        prefs(ctx).edit().putString(KEY_SNOOZED, AppUpdatePolicy.snoozeKey(update)).apply()
+        update(state)
+    }
+
+    fun snoozedKey(ctx: Context): String? = prefs(ctx).getString(KEY_SNOOZED, null)
+
+    fun isSnoozed(ctx: Context, update: AppUpdate? = state.update): Boolean =
+        AppUpdatePolicy.isSnoozed(update, snoozedKey(ctx))
+
+    fun clearSnooze(ctx: Context) {
+        prefs(ctx).edit().remove(KEY_SNOOZED).apply()
+    }
+
+    fun shouldShowBanner(ctx: Context, update: AppUpdate? = state.update): Boolean {
+        val active = state.busy || state.phase == Phase.FAILED || state.phase == Phase.CONFIRM
+        return AppUpdatePolicy.shouldShowBanner(update, BuildConfig.VERSION_CODE, snoozedKey(ctx), active)
+    }
 
     /**
      * The team's test channel (Debug settings): update.json from the owner's Drive instead of GitHub, on
@@ -96,6 +149,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
             UpdateCheck.run(app, force)
             return
         }
+        if (force) clearSnooze(app)
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         if (!force && state.phase != Phase.IDLE && now - prefs.getLong("checked", 0) < CHECK_EVERY_MS) return
@@ -106,7 +160,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
             val u = r.getOrNull()
             update(
                 when {
-                    u == null -> State(Phase.FAILED, message = AppText.get(R.string.job_update_check_failed, r.exceptionOrNull()?.message ?: AppText.get(R.string.job_update_no_answer)))
+                    u == null -> State(Phase.FAILED, message = AppText.get(R.string.job_update_check_failed, r.exceptionOrNull()?.let(OneiosFailure::cause) ?: AppText.get(R.string.job_update_no_answer)))
                     u.newerThan(BuildConfig.VERSION_CODE) -> State(Phase.AVAILABLE, u)
                     else -> State(Phase.CURRENT, u)
                 },
@@ -123,7 +177,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
         val u = candidate.getOrNull()?.takeIf { it.newerThan(BuildConfig.VERSION_CODE) }
         update(
             when {
-                failure != null -> State(Phase.FAILED, message = AppText.get(R.string.job_update_check_failed, failure.message ?: AppText.get(R.string.job_update_no_answer)))
+                failure != null -> State(Phase.FAILED, message = AppText.get(R.string.job_update_check_failed, OneiosFailure.cause(failure)))
                 u != null -> State(Phase.AVAILABLE, u)
                 else -> State(Phase.CURRENT)
             },
@@ -150,11 +204,14 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
     fun canInstall(): Boolean =
         state.phase == Phase.AVAILABLE || ((state.phase == Phase.FAILED || state.phase == Phase.CONFIRM) && state.update != null)
 
-    /** Android installer's confirmation again (the user left it); a new install when there is none. */
+    /** A failed confirmation must not implicitly start a second installation. */
     fun confirm(ctx: Context) {
-        val i = confirmIntent
-        if (state.phase == Phase.CONFIRM && i != null && runCatching { ctx.startActivity(i) }.isSuccess) return
-        install(ctx)
+        if (state.phase != Phase.CONFIRM) return
+        runCatching {
+            ctx.startActivity(checkNotNull(confirmIntent) { AppText.get(R.string.oneios_error_update_confirm) })
+        }.onFailure {
+            update(State(Phase.FAILED, state.update, message = OneiosFailure.cause(it), failedStep = R.string.oneios_error_update_install))
+        }
     }
 
     /** Downloads, checks and installs [State.update]; the app is replaced and reopened. */
@@ -169,6 +226,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
         cancelled = false
         update(State(Phase.DOWNLOADING, u))
         executor.execute {
+            var step = R.string.oneios_error_update_download
             val r = runCatching {
                 val apk = File(dir(app), APK)
                 val part = File(dir(app), "OneOS-${u.versionCode}.part")
@@ -181,11 +239,14 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
                         val pct = (done * 100 / u.bytes).toInt()
                         if (pct != state.percent) update(State(Phase.DOWNLOADING, u, pct))
                     }
+                    step = R.string.oneios_error_update_verify
                     SetDownloader.verify(part, u.bytes, u.sha256, "OneOS ${u.versionName}")
                     if (!part.renameTo(apk)) throw IOException(AppText.get(R.string.job_update_keep_failed))
                 }
+                step = R.string.oneios_error_update_verify
                 apk.setReadable(true, false)
                 checkApk(app, apk, u)
+                step = R.string.oneios_error_update_install
                 update(State(Phase.INSTALLING, u, 100))
                 val su = SuProbe.runId(ROOT_PROBE_MS)
                 if (su.state == SuState.GRANTED && su.uid == 0) {
@@ -199,7 +260,8 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
                 }
             }
             when {
-                r.isFailure -> update(State(Phase.FAILED, u, message = AppText.get(R.string.job_update_not_installed, r.exceptionOrNull()?.message ?: AppText.get(R.string.job_update_unknown_error))))
+                r.isFailure -> update(State(Phase.FAILED, u, message = AppText.get(R.string.job_update_not_installed,
+                    r.exceptionOrNull()?.let(OneiosFailure::cause) ?: AppText.get(R.string.job_update_unknown_error)), failedStep = step))
                 // Android's installer may have answered already ([onInstallerResult]).
                 r.getOrNull() == true -> if (state.phase == Phase.INSTALLING) update(State(Phase.CONFIRM, u, 100, NO_ROOT))
                 else -> update(State(Phase.INSTALLING, u, 100, AppText.get(R.string.job_update_installed_as, u.versionName)))
@@ -249,7 +311,11 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
                 val confirm = (
                     if (android.os.Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
                     else @Suppress("DEPRECATION") intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
-                    ) ?: return
+                    ) ?: run {
+                    confirmIntent = null
+                    update(State(Phase.FAILED, u, message = AppText.get(R.string.oneios_error_update_confirm), failedStep = R.string.oneios_error_update_install))
+                    return
+                }
                 confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 confirmIntent = confirm
                 update(State(Phase.CONFIRM, u, 100, NO_ROOT))
@@ -295,7 +361,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
         c.instanceFollowRedirects = true
         try {
             if (c.responseCode != HttpURLConnection.HTTP_OK) throw IOException("HTTP ${c.responseCode}")
-            return c.inputStream.use { it.readNBytes(4097) }.toString(Charsets.UTF_8)
+            return c.inputStream.use { AppUpdate.readMetadata(it, 4096) }
         } finally {
             c.disconnect()
         }

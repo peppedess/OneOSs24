@@ -2,7 +2,7 @@ package com.fahadali.oneos.core.model
 
 /**
  * xnuhost's switches on this phone (docs/oneios.md, "UI (2026-11-25)": Switches and Edit file): the staged runtime's
- * catalog (OneiOS's `oneios-tool switches --json`), the staged image's `overlay/userland/xnuhost.conf` as the tool
+ * catalog (OneiOS's `oneios-tool switches --json`), the mutable `config/xnuhost.conf` as the tool
  * reads it (`conf show FILE --json`), the rows the Switches screen shows, and the change a tap makes. Root's `conf`
  * verb (`oneios_root.sh`) runs the tool; this only reads what came back and says what to send.
  *
@@ -11,8 +11,8 @@ package com.fahadali.oneos.core.model
  * ([text]: true is "1", false "0").
  */
 object OneiosConf {
-    /** The file root edits: in the staged image set, read by xnuhost after `image/xnuhost.conf`. */
-    const val FILE = "overlay/userland/xnuhost.conf"
+    /** The mutable user/session config root edits (`$STAGE/config/xnuhost.conf`, outside `image/` and `manifest.json`). */
+    const val FILE = "config/xnuhost.conf"
 
     /** The first runtime whose oneios-tool has `switches` and `conf` (OneiOS's interface for this screen). */
     const val FIRST_RUNTIME = "0.1.33"
@@ -28,7 +28,7 @@ object OneiosConf {
 
     enum class Where { CONF, BOOT_ARG }
 
-    enum class Kind { BOOL, CHOICE, INT, TEXT }
+    enum class Kind { BOOL, CHOICE, INT, SIZE, TEXT }
 
     /** How the screen changes a switch: a toggle (bool, or a choice with an `off`), else a picker of its kind. */
     enum class Control { TOGGLE, CHOICE, NUMBER, TEXT }
@@ -50,6 +50,11 @@ object OneiosConf {
         val warning: String?,
         /** "session" (the next switch) or "kernel" (needs Update the kernel). */
         val restart: String?,
+        val also: List<String> = emptyList(),
+        val items: List<String> = emptyList(),
+        val unique: Boolean = false,
+        val maxLen: Long? = null,
+        val many: Boolean = false,
     ) {
         val control: Control
             get() = when {
@@ -96,7 +101,28 @@ object OneiosConf {
         }
     }
 
-    data class Catalog(val version: Int, val switches: List<Switch>)
+    enum class HardwareFeature(val key: String, val onValue: String, val offValue: String) {
+        PEN("pen", "auto", "off"),
+        MOTION("sensors", "auto", "off"),
+        HAPTICS("haptics", "auto", "off"),
+        WIFI("wifi", "auto", "off"),
+        VIDEO_ENCODER("encoder", "auto", "off"),
+        TAP_TO_WAKE("touch-wake-gesture", "1", "0"),
+    }
+
+    data class HardwareSetting(val feature: HardwareFeature, val override: String?) {
+        fun change(value: String?): Change = if (value == null) Change.Unset(feature.key) else Change.Put(feature.key, value)
+    }
+
+    data class Catalog(
+        val version: Int,
+        val switches: List<Switch>,
+        val hardware: List<HardwareFeature> = emptyList(),
+        /** Config-only keys have rules too, but do not become rows on the Switches screen. */
+        val keys: List<Switch> = emptyList(),
+    ) {
+        val rules = (keys + switches).associateBy { it.name }
+    }
 
     data class LineError(val line: Int?, val message: String)
 
@@ -107,7 +133,7 @@ object OneiosConf {
         val set: Map<String, String>,
         val bootArgsAdd: Map<String, String>,
         val unknown: List<String>,
-        /** What xnuhost refuses: with one of these the whole file is refused and iOS does not start at the next switch. */
+        /** Errors block a normal save. Older and newer xnuhost versions differ in what they ignore. */
         val errors: List<LineError>,
         /** What xnuhost reads but the tool points out (a key given twice): they do not stop anything. */
         val warnings: List<LineError> = emptyList(),
@@ -167,24 +193,28 @@ object OneiosConf {
     fun parseCatalog(json: String): Result<Catalog> = runCatching {
         val root = JsonRead.parse(json) as? Map<*, *> ?: error("the catalog is not a JSON object")
         val version = (root["version"] as? Long)?.toInt() ?: error("the catalog has no version")
-        val list = root["switches"] as? List<*> ?: error("the catalog has no switches")
-        val seen = HashSet<String>()
-        val switches = list.mapIndexedNotNull { i, v ->
+        fun words(v: Any?) = (v as? List<*>)?.mapNotNull { text(it) }
+        fun entries(list: List<*>) = list.mapIndexedNotNull { i, v ->
             val o = v as? Map<*, *> ?: error("switch ${i + 1} is not an object")
             val name = (o["name"] as? String)?.takeIf(NAME::matches) ?: return@mapIndexedNotNull null
-            if (!seen.add(name)) return@mapIndexedNotNull null
+            val where = when (o["where"]) {
+                null, "conf" -> Where.CONF
+                "boot-arg" -> Where.BOOT_ARG
+                else -> return@mapIndexedNotNull null
+            }
             val kind = when (o["kind"]) {
                 "bool" -> Kind.BOOL
                 "choice" -> Kind.CHOICE
                 "int" -> Kind.INT
+                "size" -> Kind.SIZE
                 "text" -> Kind.TEXT
                 else -> return@mapIndexedNotNull null
             }
             Switch(
                 name = name,
-                where = if (o["where"] == "boot-arg") Where.BOOT_ARG else Where.CONF,
+                where = where,
                 kind = kind,
-                values = (o["values"] as? List<*>)?.mapNotNull { text(it) },
+                values = words(o["values"]),
                 min = number(o["min"]),
                 max = number(o["max"]),
                 default = text(o["default"]),
@@ -195,16 +225,35 @@ object OneiosConf {
                 phone = o["phone"] as? String,
                 warning = (o["warning"] as? String)?.takeIf { it.isNotBlank() },
                 restart = o["restart"] as? String,
+                also = words(o["also"]).orEmpty(),
+                items = words(o["items"]).orEmpty(),
+                unique = o["unique"] == true,
+                maxLen = number(o["max_len"]),
+                many = o["many"] == true,
             )
+        }.distinctBy { it.name }
+        val switches = entries(root["switches"] as? List<*> ?: error("the catalog has no switches"))
+        // Older catalogs list bare names here. Keep their switch rows but infer no rule for a name alone.
+        val keys = entries((root["keys"] as? List<*>).orEmpty().filterIsInstance<Map<*, *>>())
+        // Some runtime features are config keys, so they are absent from the general Switches list.
+        val hardwareRules = keys + switches
+        val hardware = HardwareFeature.entries.filter { feature ->
+            hardwareRules.any { rule ->
+                rule.name == feature.key && rule.where == Where.CONF && !rule.many && when (rule.kind) {
+                    Kind.BOOL -> feature.onValue == "1" && feature.offValue == "0"
+                    Kind.CHOICE -> rule.values?.containsAll(listOf(feature.onValue, feature.offValue)) == true
+                    else -> false
+                }
+            }
         }
-        Catalog(version, switches)
+        Catalog(version, switches, hardware, keys)
     }
 
     fun parseShow(json: String): Result<Show> = runCatching {
         val root = JsonRead.parse(json) as? Map<*, *> ?: error("conf show's answer is not a JSON object")
         Show(
             path = root["path"] as? String,
-            text = root["text"] as? String ?: "",
+            text = root["text"] as? String ?: error("conf show returned no text"),
             set = map(root["set"]),
             bootArgsAdd = map(root["boot_args_add"]),
             unknown = (root["unknown"] as? List<*>)?.mapNotNull { text(it) }.orEmpty(),
@@ -221,14 +270,18 @@ object OneiosConf {
     fun parseAnswer(json: String): Answer? {
         val root = runCatching { JsonRead.parse(json) }.getOrNull() as? Map<*, *> ?: return null
         val error = (root["error"] as? String)?.takeIf { it.isNotBlank() }
+        if (error == null && root["ok"] !is Boolean && root["errors"] !is List<*>) return null
         val errors = errors(root["errors"])
-        val ok = (root["ok"] as? Boolean) ?: (error == null && errors.isEmpty())
+        if ("errors" in root && (root["errors"] as? List<*>)?.size != errors.size) return null
+        val ok = root["ok"] != false && error == null && errors.isEmpty()
         return Answer(ok, error, errors, errors(root["warnings"]))
     }
 
     private fun errors(v: Any?): List<LineError> = (v as? List<*>)?.mapNotNull { e ->
         when (e) {
-            is Map<*, *> -> (e["message"] as? String)?.let { LineError((e["line"] as? Long)?.toInt(), it) }
+            is Map<*, *> -> (e["message"] as? String)?.let {
+                LineError((e["line"] as? Long)?.takeIf { n -> n in 1..Int.MAX_VALUE.toLong() }?.toInt(), it)
+            }
             is String -> LineError(null, e)
             else -> null
         }
@@ -272,6 +325,10 @@ object OneiosConf {
 
     // --- The screen -------------------------------------------------------------------
 
+    /** Phone and image defaults depend on the target. Show only the saved override here. */
+    fun hardwareSettings(catalog: Catalog, show: Show): List<HardwareSetting> =
+        catalog.hardware.map { HardwareSetting(it, show.set[it.key]) }
+
     /** The rows grouped by the catalog's `group`, in the catalog's order of first appearance. */
     fun groups(catalog: Catalog, show: Show): List<Group> =
         catalog.switches.groupBy { it.group }.map { (g, list) -> Group(g, list.map { Row(it, show.valueOf(it)) }) }
@@ -294,6 +351,80 @@ object OneiosConf {
 
     /** Reset: back to the default. */
     fun reset(row: Row): Change = Change.Unset(row.switch.name)
+
+    /** The configured runtime engine in [show] (`set["engine"]`, falling back to scanning `text` in plain mode). */
+    fun engineOf(show: Show?): OneiosEngine {
+        if (show == null) return OneiosEngine.XNU
+        show.set["engine"]?.let { return OneiosEngine.of(it) }
+        var found: String? = null
+        for (raw in show.text.lineSequence()) {
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            if (line.substring(0, eq).trim() == "engine") found = line.substring(eq + 1).trim()
+        }
+        return OneiosEngine.of(found)
+    }
+
+    /**
+     * Config edits for selecting a runtime [engine]:
+     *  - [OneiosEngine.IKERNEL]: sets `engine=ikernel` and `session-mode=takeover`, and unsets hosted-XNU RAM
+     *    reserve/cap overrides (`ram`, `ram-percent`, `ram-session-reserve`, `ram-giveback`) so iKernel automatically
+     *    allocates full CPU, GPU, and RAM with zero reserved RAM limit.
+     *  - [OneiosEngine.XNU]: sets `engine=xnu` when [explicitXnu] is true (e.g. overriding an image default), else
+     *    unsets `engine` while leaving all existing hosted-XNU settings unchanged.
+     */
+    data class EnginePlan(val sets: List<Change.Put>, val unsets: List<Change.Unset>)
+
+    fun enginePlan(engine: OneiosEngine, explicitXnu: Boolean = false): EnginePlan = when (engine) {
+        OneiosEngine.IKERNEL -> EnginePlan(
+            sets = listOf(
+                Change.Put("engine", OneiosEngine.IKERNEL.word),
+                Change.Put("session-mode", OneiosSystem.MODE_TAKEOVER),
+            ),
+            unsets = OneiosEngine.IKERNEL_CLEARED_RAM_KEYS.map { Change.Unset(it) },
+        )
+        OneiosEngine.XNU -> if (explicitXnu) {
+            EnginePlan(sets = listOf(Change.Put("engine", OneiosEngine.XNU.word)), unsets = emptyList())
+        } else {
+            EnginePlan(sets = emptyList(), unsets = listOf(Change.Unset("engine")))
+        }
+    }
+
+    /**
+     * Rewrites `xnuhost.conf` [text] for [engine], matching `oneios_root.sh conf engine`: preserves comments and
+     * unrelated keys in order, strips old `engine=` lines (and for [OneiosEngine.IKERNEL] also strips `session-mode=`
+     * and hosted-XNU RAM reserve/cap keys), then appends the required lines.
+     */
+    fun applyEngine(text: String, engine: OneiosEngine, explicitXnu: Boolean = false): String {
+        val drop = when (engine) {
+            OneiosEngine.IKERNEL -> (setOf("engine", "session-mode") + OneiosEngine.IKERNEL_CLEARED_RAM_KEYS)
+            OneiosEngine.XNU -> setOf("engine")
+        }
+        val kept = mutableListOf<String>()
+        for (raw in text.split('\n')) {
+            val line = raw.trimEnd('\r')
+            val trimmed = line.trim()
+            val key = if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) trimmed.substring(0, eq).trim() else null
+            } else null
+            if (key != null && key in drop) continue
+            kept += line
+        }
+        while (kept.isNotEmpty() && kept.last().isEmpty()) kept.removeAt(kept.lastIndex)
+        when (engine) {
+            OneiosEngine.IKERNEL -> {
+                kept += "engine=${OneiosEngine.IKERNEL.word}"
+                kept += "session-mode=${OneiosSystem.MODE_TAKEOVER}"
+            }
+            OneiosEngine.XNU -> if (explicitXnu) {
+                kept += "engine=${OneiosEngine.XNU.word}"
+            }
+        }
+        return if (kept.isEmpty()) "" else kept.joinToString("\n") + "\n"
+    }
 
     /** Root's stdin for `conf set` or `conf unset`: one `NAME=VALUE` (or `NAME`) a line. */
     fun stdin(changes: List<Change>): String {
@@ -322,6 +453,7 @@ object OneiosConf {
         val tool: Boolean,
         val parts: Map<String, String>,
         val noCatalog: Boolean,
+        val engine: OneiosEngine? = null,
     ) {
         val catalog: Catalog? get() = parts["catalog"]?.let { parseCatalog(it).getOrNull() }
 
@@ -335,6 +467,7 @@ object OneiosConf {
             fun parse(lines: List<String>): Reply {
                 var tool = false
                 var noCatalog = false
+                var engine: OneiosEngine? = null
                 val parts = LinkedHashMap<String, StringBuilder>()
                 var current: StringBuilder? = null
                 for (raw in lines) {
@@ -343,6 +476,7 @@ object OneiosConf {
                         l == "@@RESULT conf tool" -> tool = true
                         l == "@@RESULT conf plain" -> tool = false
                         l == "@@RESULT catalog none" -> noCatalog = true
+                        l.startsWith("@@RESULT engine ") -> engine = OneiosEngine.parseOrNull(l.removePrefix("@@RESULT engine ").trim())
                         l.startsWith("@@RESULT part ") -> current = StringBuilder().also { parts[l.removePrefix("@@RESULT part ").trim()] = it }
                         l.startsWith("@@") -> current = null
                         l.startsWith("| ") || l == "|" -> current?.let { b ->
@@ -351,7 +485,7 @@ object OneiosConf {
                         }
                     }
                 }
-                return Reply(tool, parts.mapValues { (k, v) -> if (k == "text" && v.isNotEmpty()) "$v\n" else v.toString() }, noCatalog)
+                return Reply(tool, parts.mapValues { (k, v) -> if (k == "text" && v.isNotEmpty()) "$v\n" else v.toString() }, noCatalog, engine)
             }
         }
     }

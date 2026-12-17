@@ -26,13 +26,41 @@ data class AppUpdate(
      * "*" = every system (the session scripts changed). Empty = unknown, said as an app update.
      */
     val systems: Set<String> = emptySet(),
+    /** Release tag (e.g. "v0.1.72") when sourced from GitHub Releases; null for legacy update.json. */
+    val tag: String? = null,
+    /** Human-readable release title (GitHub `name`), if present. */
+    val releaseName: String? = null,
+    /** Full GitHub release changelog markdown (`body`), if present. */
+    val changelog: String? = null,
+    /** Release publication timestamp (`published_at`), if present. */
+    val publishedAt: String? = null,
+    /** GitHub release page URL (`html_url`), if present. */
+    val releaseUrl: String? = null,
 ) {
     fun newerThan(code: Int): Boolean = versionCode > code
+
+    /** Stable snooze/dismiss identifier for this release (prefers release tag, falls back to versionCode). */
+    val releaseKey: String get() = tag?.takeIf { it.isNotBlank() } ?: versionCode.toString()
 
     /** Whether this release changes the files of [imageId]'s system. */
     fun changes(imageId: String): Boolean = "*" in systems || imageId in systems
 
     companion object {
+        /** Bounded UTF-8 release metadata, including on Android 12 without InputStream.readNBytes. */
+        fun readMetadata(input: java.io.InputStream, maxBytes: Int): String {
+            require(maxBytes in 1..(1 shl 20))
+            val bytes = ByteArray(maxBytes)
+            var used = 0
+            while (used < maxBytes) {
+                val n = input.read(bytes, used, maxBytes - used)
+                if (n < 0) break
+                if (n == 0) throw java.io.IOException("No progress reading the update response")
+                used += n
+            }
+            if (used == maxBytes && input.read() != -1) throw java.io.IOException("Update response exceeds $maxBytes bytes")
+            return String(bytes, 0, used, Charsets.UTF_8)
+        }
+
         const val URL = "https://github.com/fahadalijaved/OneOS/releases/latest/download/update.json"
         const val APK_PREFIX = "https://github.com/fahadalijaved/OneOS/releases/download/"
 

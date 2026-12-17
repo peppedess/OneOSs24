@@ -36,6 +36,19 @@ object OneiosTool {
 
     /** Scope is chosen for this submission only. Exact older sessions never pull in current logs. */
     sealed interface LogSelection {
+        val hasArchived: Boolean get() = this != Latest
+
+        /** Preserve the exact set chosen in the picker. Never fall back to all or latest. */
+        class Picked(ids: List<String>) : LogSelection {
+            val ids = ids.toList()
+            init {
+                require(ids.size >= 2 && ids.distinct().size == ids.size)
+                require(ids.all { it == OneiosLogs.SESSION || (it.startsWith("xnuhost-") && OneiosLogs.validId(it)) })
+            }
+
+            val members get() = ids.map { if (it == OneiosLogs.SESSION) "xnuhost-session.log" else OneiosLogs.fileName(it) }
+        }
+
         data object Latest : LogSelection
         data object All : LogSelection
         data class Earlier(val id: String) : LogSelection {
@@ -69,6 +82,9 @@ object OneiosTool {
                 put("history_scope", "all")
             }
             is LogSelection.Earlier -> put("include", listOf(OneiosLogs.path(selection.id)))
+            is LogSelection.Picked -> put("include", selection.ids.map {
+                if (it == OneiosLogs.SESSION) "xnuhost" else OneiosLogs.path(it)
+            })
             null -> Unit
         }
         if (challenge != null) {
@@ -98,7 +114,9 @@ object OneiosTool {
         }
     }
 
-    data class TelemetrySession(val id: String, val runtimeVersion: String?, val fingerprint: String?)
+    data class TelemetrySession(val id: String, val runtimeVersion: String?, val fingerprint: String?, val runtimeEngine: String? = null)
+
+    fun telemetryFingerprint(value: Any?): String? = (value as? String)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
 
     /** Accept only the runtime's own assigned slot names, never arbitrary paths. */
     fun telemetrySessions(raw: Map<String, Any?>): List<TelemetrySession>? {
@@ -108,8 +126,11 @@ object OneiosTool {
             val id = (row["id"] as? String)?.takeIf { it == "session" || it.matches(Regex("""logs/xnuhost-[0-9]{1,20}\.log""")) }
                 ?: return@mapNotNull null
             val version = OneiosTelemetryCharts.validVersion(row["runtime_version"])
-            val fingerprint = (row["fingerprint"] as? String)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
-            TelemetrySession(id, version, fingerprint)
+            val fingerprint = telemetryFingerprint(row["fingerprint"])
+            // Large logs can have an explicit null in the bounded preview. Keep the
+            // session in order so report-attest can read the engine from the full log.
+            val engine = row["runtime_engine"]?.let { OneiosTelemetryCharts.validEngine(it) ?: return@mapNotNull null }
+            TelemetrySession(id, version, fingerprint, engine)
         }.distinctBy { it.id }
     }
 

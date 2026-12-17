@@ -18,13 +18,16 @@ import androidx.appcompat.app.AlertDialog
 import androidx.core.widget.NestedScrollView
 import com.fahadali.oneos.R
 import com.fahadali.oneos.core.model.OneiosConf
+import com.fahadali.oneos.core.model.OneiosConfLint.Issue
+import com.fahadali.oneos.core.model.OneiosEngine
 import com.fahadali.oneos.session.OneiosConfJob
 import com.fahadali.oneos.session.OneiosJob
+import com.fahadali.oneos.session.OneiosToolJob
 import dev.oneuiproject.oneui.layout.ToolbarLayout
 import dev.oneuiproject.oneui.widget.SwitchItemView
 
 /**
- * Switches (docs/oneios.md, "UI (2026-11-25)"): xnuhost's settings in the staged image's overlay/userland/xnuhost.conf,
+ * Switches (docs/oneios.md, "UI (2026-11-25)"): xnuhost's settings in config/xnuhost.conf,
  * from the staged runtime's catalog ([OneiosConf], [OneiosConfJob]), grouped by the catalog's groups. A toggle for an
  * on/off switch (a choice with an `off` value too: on is the default), a picker for the others; the help as the
  * summary, a badge for a switch not tested on a phone, its warning; a dot and Reset for one not at its default. Every
@@ -33,6 +36,7 @@ import dev.oneuiproject.oneui.widget.SwitchItemView
  */
 class OneiosSwitchesActivity : EdgeToEdgeActivity() {
     private lateinit var toolbar: ToolbarLayout
+    private val ui = OneiosConfUi(this)
     private var unsubscribe: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,10 +54,13 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
 
     override fun onStart() {
         super.onStart()
-        // The list, its values and every answer of root (not the seconds of a write).
-        unsubscribe = OneiosConfJob.observeBy({ listOf(it.loading, it.writing, it.loaded, it.catalog, it.noCatalog, it.show, it.problem, it.lastOp) }) { render() }
-        // Read whenever the screen opens: the file may have changed (Edit file, a new image set, a PC's stage).
+        // The file may have changed in Edit file or via a new runtime or a PC's stage.
         if (!OneiosConfJob.state.busy) OneiosConfJob.load(this)
+        // The list, its values and every answer of root (not the seconds of a write).
+        val a = OneiosConfJob.observeBy({ listOf(it.loading, it.writing, it.loaded, it.catalog, it.noCatalog, it.show, it.problem, it.lastOp) }) { render() }
+        val b = OneiosJob.observeBy({ listOf(it.status?.engine, it.status?.ikernelReady, it.status?.sessionOpen, it.status?.sessionReturning, it.busy) }) { render() }
+        val tool = OneiosToolJob.observeBy({ it.busy }) { render() }
+        unsubscribe = { a(); b(); tool() }
     }
 
     override fun onStop() {
@@ -72,41 +79,103 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         val status = OneiosJob.state.status
         val session = status?.sessionOpen == true
         val returning = status?.sessionReturning == true
-        val canWrite = !c.busy && !session && OneiosConfJob.canWrite()
+        val canWrite = c.loaded && OneiosConfJob.canWrite()
+        val failure = ui.operation(c)?.takeUnless { c.busy || c.lastOp == "check" }
 
         val head = PrebootCards.section(column, gap = false)
         when {
             c.loading && !c.loaded -> PrebootCards.row(head, getString(R.string.oneios_switches_loading))
             c.writing -> PrebootCards.row(head, getString(R.string.oneios_switches_saving))
-            c.problem != null -> PrebootCards.row(head, getString(R.string.oneios_tool_not_started), c.problem)
+            failure != null -> {
+                val action = if (c.lastOp == "load") {
+                    OneiosErrors.Action(getString(R.string.oneios_switches_reload)) { OneiosConfJob.load(this) }
+                } else {
+                    OneiosErrors.Action(getString(R.string.oneios_switches_edit)) { startActivity(OneiosConfEditActivity.intent(this)) }
+                }
+                OneiosErrors.row(this, head, failure, action)
+            }
             returning -> PrebootCards.row(head, getString(R.string.oneios_page_sub_returning), getString(R.string.oneios_switches_session_returning))
             session -> PrebootCards.row(head, getString(R.string.oneios_page_sub_open), getString(R.string.oneios_switches_session))
+            c.loaded && c.noCatalog && c.tool -> PrebootCards.row(head, getString(R.string.oneios_switches_edit), getString(R.string.oneios_conf_no_rules))
             c.loaded && c.noCatalog -> PrebootCards.row(head, getString(R.string.oneios_switches_old, OneiosConf.FIRST_RUNTIME), getString(R.string.oneios_switches_old_line))
             else -> PrebootCards.row(head, getString(R.string.oneios_switches_next), getString(R.string.oneios_switches_line))
         }
-        if (head.childCount <= 1) column.removeView(head)
-
         val show = c.show
-        if (show != null && show.errors.isNotEmpty()) {
-            // Serious: xnuhost refuses the whole file with one of these (OneiOS's conf: a line without =, a key it does
-            // not read, a bad value), so the next switch does not start iOS. Edit file fixes them.
-            val bad = PrebootCards.section(column, getString(R.string.oneios_switches_problems))
-            PrebootCards.row(bad, getString(R.string.oneios_switches_edit), getString(R.string.oneios_switches_problems_line), chevron = true) {
-                startActivity(OneiosConfEditActivity.intent(this))
+        val errors = c.saved?.errors.orEmpty()
+        val warnings = c.saved?.warnings.orEmpty()
+        if (errors.isNotEmpty()) {
+            val bad = PrebootCards.section(column, getString(R.string.oneios_conf_error_count, errors.size))
+            fun open(issue: Issue) =
+                OneiosErrors.Action(getString(R.string.oneios_switches_edit)) {
+                    startActivity(OneiosConfEditActivity.intent(this, issue.line))
+                }
+            OneiosErrors.row(this, bad, ui.failure(errors.first()), open(errors.first()))
+            if (errors.size > 1) PrebootCards.row(bad, getString(R.string.oneios_conf_review), chevron = true) {
+                ui.review(errors, warnings = false) { OneiosErrors.show(this, ui.failure(it), open(it)) }
             }
-            for (e in show.errors) PrebootCards.row(bad, e.line?.let { getString(R.string.oneios_conf_line, it, e.message) } ?: e.message)
         }
-        if (show != null && show.warnings.isNotEmpty()) {
-            // Warnings stop nothing (a key given twice: the last one is used).
-            val warn = PrebootCards.section(column, getString(R.string.oneios_conf_warnings))
-            for (w in show.warnings) PrebootCards.row(warn, w.line?.let { getString(R.string.oneios_conf_line, it, w.message) } ?: w.message)
+        if (warnings.isNotEmpty()) {
+            val warn = PrebootCards.section(column)
+            PrebootCards.row(warn, getString(R.string.oneios_conf_warning_count, warnings.size),
+                getString(R.string.oneios_conf_warning_info), chevron = true) {
+                ui.warnings(warnings, R.string.oneios_switches_edit) { startActivity(OneiosConfEditActivity.intent(this, it.line)) }
+            }
         }
+        if (status?.runtime != null) {
+            val engine = show?.let { OneiosConf.engineOf(it) } ?: status.engine
+            val engineCard = PrebootCards.section(column, getString(R.string.oneios_engine_title))
+            val engineTitle = if (engine == OneiosEngine.IKERNEL) getString(R.string.oneios_engine_ikernel_badge) else engine.label
+            PrebootCards.row(
+                engineCard,
+                engineTitle,
+                OneiosActions.engineSummary(this, engine, status.ikernelReady),
+                chevron = true,
+                enabled = canWrite,
+            ) { OneiosActions.askEngine(this, engine) }
+        }
+        val hardware = c.catalog?.let { catalog -> show?.let { OneiosConf.hardwareSettings(catalog, it) } }.orEmpty()
+        if (hardware.isNotEmpty()) {
+            val card = PrebootCards.section(column, getString(R.string.oneios_hardware_options))
+            for (setting in hardware) hardwareRow(card, setting, canWrite)
+        }
+        val hardwareKeys = hardware.mapTo(hashSetOf()) { it.feature.key }
         for (g in c.groups) {
+            val rows = g.rows.filter { it.switch.name !in hardwareKeys }
+            if (rows.isEmpty()) continue
             val card = PrebootCards.section(column, g.name)
-            for (r in g.rows) row(card, r, canWrite)
+            for (r in rows) row(card, r, canWrite)
         }
         invalidateOptionsMenu()
-        scroll.post { scroll.scrollTo(0, at) }
+        scroll.post { scroll.scrollTo(0, if (failure != null) 0 else at) }
+    }
+
+    private fun hardwareRow(card: LinearLayout, setting: OneiosConf.HardwareSetting, canWrite: Boolean) {
+        val feature = setting.feature
+        val title = getString(when (feature) {
+            OneiosConf.HardwareFeature.PEN -> R.string.oneios_hardware_pen
+            OneiosConf.HardwareFeature.MOTION -> R.string.oneios_hardware_motion
+            OneiosConf.HardwareFeature.HAPTICS -> R.string.oneios_hardware_haptics
+            OneiosConf.HardwareFeature.WIFI -> R.string.oneios_hardware_wifi
+            OneiosConf.HardwareFeature.VIDEO_ENCODER -> R.string.oneios_hardware_encoder
+            OneiosConf.HardwareFeature.TAP_TO_WAKE -> R.string.oneios_hardware_tap_wake
+        })
+        val values = listOf(null, feature.onValue, feature.offValue)
+        val labels = listOf(
+            getString(R.string.oneios_hardware_device_default),
+            getString(if (feature.onValue == "auto") R.string.oneios_hardware_auto else R.string.oneios_hardware_on),
+            getString(R.string.oneios_hardware_off),
+        )
+        val selection = values.indexOf(setting.override)
+        val current = labels.getOrNull(selection) ?: getString(R.string.oneios_hardware_custom, setting.override.orEmpty())
+        PrebootCards.row(card, title, current, chevron = true, enabled = canWrite) {
+            AlertDialog.Builder(this).setTitle(title)
+                .setSingleChoiceItems(labels.toTypedArray(), selection) { dialog, i ->
+                    if (values[i] != setting.override) OneiosConfJob.change(this, listOf(setting.change(values[i])))
+                    dialog.dismiss()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
     }
 
     /** The summary: the help, the value of a picker, the kernel's need, the phone badge and the warning in colour. */
@@ -214,8 +283,7 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
             isEnabled = !c.busy
         }
-        val changed = c.groups.flatMap { it.rows }.filter { it.changed }
-        if (changed.isNotEmpty()) menu.add(Menu.NONE, M_RESET_ALL, Menu.NONE, R.string.oneios_switches_reset_all).apply {
+        if (resetChanges(c).isNotEmpty()) menu.add(Menu.NONE, M_RESET_ALL, Menu.NONE, R.string.oneios_switches_reset_all).apply {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
             isEnabled = OneiosConfJob.canWrite() && OneiosJob.state.status?.sessionOpen != true
         }
@@ -226,16 +294,23 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         when (item.itemId) {
             M_RELOAD -> OneiosConfJob.load(this)
             M_RESET_ALL -> {
-                val changed = OneiosConfJob.state.groups.flatMap { it.rows }.filter { it.changed }
                 AlertDialog.Builder(this).setTitle(R.string.oneios_switches_reset_all).setMessage(R.string.oneios_switches_reset_all_confirm)
                     .setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(R.string.oneios_switches_reset) { _, _ ->
-                        changed.chunked(OneiosConf.MAX_CHANGES).firstOrNull()?.let { OneiosConfJob.change(this, it.map(OneiosConf::reset)) }
+                        val changes = resetChanges(OneiosConfJob.state).take(OneiosConf.MAX_CHANGES)
+                        OneiosConfJob.change(this, changes)
                     }.show()
             }
             else -> return super.onOptionsItemSelected(item)
         }
         return true
+    }
+
+    private fun resetChanges(c: OneiosConfJob.State): List<OneiosConf.Change> {
+        val hardware = c.catalog?.let { catalog -> c.show?.let { OneiosConf.hardwareSettings(catalog, it) } }.orEmpty()
+        val defaults = hardware.filter { it.override != null }.map { it.change(null) }
+        val advanced = c.groups.flatMap { it.rows }.filter { it.changed }.map(OneiosConf::reset)
+        return (defaults + advanced).distinctBy { it.name }
     }
 
     companion object {

@@ -84,13 +84,21 @@
 #                               the image's set again (owner-trust.json and the
 #                               GPU addon as it kept them), with its own receipt.
 #                               Refuses with no fallback or during a session.
-#   switch <versionCode> <ack> [hosted|takeover]
+#   repair-ikernel
+#     Restore supported cache files with the verified runtime tool, then verify; never start a session.
+#   update-ikernel
+#     Download, migrate and verify native iOS 27.3. Switching is a separate user action.
+#   ikernel-storage show|auto|<GiB>
+#     Read iKernel storage or change the shared capacity while iOS is stopped.
+#   switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel]
 #                               the preflight, then the session, detached, in
 #                               init's mount namespace (ack 1 = the
 #                               experimental tick; takeover = the Android
 #                               takeover's toggle, passed to the switch as
-#                               ONEIOS_SESSION_MODE=takeover; hosted or none:
-#                               nothing passed, the image's xnuhost.conf decides)
+#                               ONEIOS_SESSION_MODE=takeover; ikernel = native
+#                               iKernel engine, forces takeover and exports
+#                               ONEIOS_ENGINE=ikernel; hosted/xnu or omitted:
+#                               xnuhost.conf decides)
 #   return                      Back to One UI: runs oneios_return.sh, detached,
 #                               in init's mount namespace. With no open session
 #                               that script does nothing
@@ -103,6 +111,8 @@
 #   uncheck <id>                the put-back step of <id> alone, for a check
 #                               whose root command the app had to end
 #   checkfile <id>              the picture a camera check wrote, in base64
+#   switchlog <offset>          read only: follow switch.log at a byte offset
+#                               for at most 5 minutes and 1 MiB
 #   logs                        read only: the session logs in the stage (this
 #                               session's or the last one's xnuhost.log, the
 #                               five earlier ones, the switch's, the return's
@@ -122,7 +132,7 @@
 #   untool                      the backstop: ends every process of the
 #                               staged bin/oneios-tool serve (SIGTERM, 2 s,
 #                               SIGKILL)
-#   conf <load|show|check|set|unset|write|write-force|restore>
+#   conf <load|show|check|set|unset|write|write-force|restore|engine>
 #                               xnuhost's switches: the separate mutable
 #                               $STAGE/config/xnuhost.conf (outside image/ and
 #                               manifest.json, overriding image defaults)
@@ -133,7 +143,8 @@
 #                               touching image/, manifest.json, image.sha256,
 #                               image.ids or kernel.prev/.
 #                               stdin: set's NAME=VALUE lines, unset's names,
-#                               write's and check's text (64 KiB at most).
+#                               engine's word (xnu or ikernel), write's and
+#                               check's text (64 KiB at most).
 #                               load, show and check only read; the others
 #                               never during a session. A tool without conf:
 #                               the plain file, no checks
@@ -230,6 +241,63 @@ own() { # <path> <mode>
 }
 boot_id() { cat "$T/proc/sys/kernel/random/boot_id" 2>/dev/null; }
 conf() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1; }
+# Last engine= value across the given xnuhost.conf files (comments and blanks ignored).
+conf_engine_from() { # <file...>
+    awk '
+        {
+            t = $0
+            sub(/\r$/, "", t)
+            sub(/^[ \t]+/, "", t)
+            if (t == "" || substr(t, 1, 1) == "#") next
+            eq = index(t, "=")
+            if (eq <= 1) next
+            k = substr(t, 1, eq - 1)
+            sub(/[ \t]+$/, "", k)
+            if (k != "engine") next
+            v = substr(t, eq + 1)
+            sub(/^[ \t]+/, "", v)
+            sub(/[ \t]+$/, "", v)
+            val = v
+        }
+        END { if (val != "") print val }
+    ' "$@" 2>/dev/null
+}
+# Effective runtime engine from image defaults and mutable config/xnuhost.conf (last wins; default xnu).
+conf_engine_read() {
+    set --
+    for cf in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do
+        [ -f "$cf" ] && [ ! -L "$cf" ] && mine "$cf" && set -- "$@" "$cf"
+    done
+    [ $# -gt 0 ] || { echo xnu; return 0; }
+    case "$(conf_engine_from "$@")" in
+        ikernel) echo ikernel ;;
+        *) echo xnu ;;
+    esac
+}
+image_engine_is_ikernel() {
+    set --
+    for cf in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf"; do
+        [ -f "$cf" ] && [ ! -L "$cf" ] && mine "$cf" && set -- "$@" "$cf"
+    done
+    [ $# -gt 0 ] || return 1
+    [ "$(conf_engine_from "$@")" = ikernel ]
+}
+# Fast check (no hashing): a staged runtime executable exists, is plain, root-owned, executable, and listed in runtime.sha256.
+runtime_bin_present() { # <relpath>
+    [ -d "$STAGE/runtime" ] && mine "$STAGE/runtime" && [ -f "$STAGE/runtime.sha256" ] && mine "$STAGE/runtime.sha256" || return 1
+    rb="$STAGE/runtime/$1"
+    [ -f "$rb" ] && [ ! -L "$rb" ] && [ -x "$rb" ] && mine "$rb" || return 1
+    awk -v p="$1" '$2 == p { f = 1 } END { exit !f }' "$STAGE/runtime.sha256" 2>/dev/null
+}
+# Verify both native executables before enabling iKernel or starting a session.
+ikernel_bins_ok() {
+    for ik_bin in bin/ikernel bin/ikernel-gpuhost; do
+        runtime_bin_present "$ik_bin" || refuse "this runtime has no $ik_bin: get a runtime built with iKernel"
+        ik_want=$(awk -v p="$ik_bin" '$2 == p { print $1 }' "$STAGE/runtime.sha256" 2>/dev/null | head -n 1)
+        is_hex64 "$ik_want" && [ "$(sha "$STAGE/runtime/$ik_bin")" = "$ik_want" ] ||
+            refuse "$ik_bin is not the file that was staged: stage the runtime again"
+    done
+}
 find_bb() {
     BB=""
     for c in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
@@ -350,13 +418,35 @@ do_status() {
         is_hex64 "$rts" || continue
         say "@@RESULT rtkb $rtb $rts"
     done
+    # Runtime engine selection and iKernel availability in the staged runtime (read-only).
+    ik_has=0
+    ik_gpu=0
+    runtime_bin_present bin/ikernel && ik_has=1
+    runtime_bin_present bin/ikernel-gpuhost && ik_gpu=1
+    ik_engine=$(conf_engine_read)
+    say "@@RESULT engine $ik_engine $ik_has $ik_gpu"
     st=$(cat "$STAGE/control/state" 2>/dev/null)
     if session_open; then say "@@RESULT session open ${st:-running}"; else say "@@RESULT session none ${st:-never}"; fi
+    if [ "$ik_engine:$ik_has:$ik_gpu" = ikernel:1:1 ] && ! session_open &&
+        mine "$STAGE/ikernel-root" && [ -f "$STAGE/ikernel-root/.system-volume" ] &&
+        mine "$STAGE/runtime/bin" && (tool_check) >/dev/null 2>&1; then
+        # The hosted manifest stays on 24B156 even after a native update.
+        if native=$("$TOOL_BIN" phone ikernel update-v54 --local "$STAGE" --check </dev/null 2>/dev/null); then
+            case "$native" in
+                "iKernel: installed 24B156") say "@@RESULT native 24B156" ;;
+                "iKernel: installed 24C69") say "@@RESULT native 24C69" ;;
+            esac
+        elif ! "$TOOL_BIN" phone ikernel update-v54 --help </dev/null >/dev/null 2>&1; then
+            say "@@RESULT native runtime"
+        fi
+    fi
     o=$(head -n 1 "$STAGE/return.outcome" 2>/dev/null | cut -c1-200)
     case "$o" in inplace\ *|failsafe\ *|reboot\ *) say "@@RESULT outcome $o" ;; *) say "@@RESULT outcome none" ;; esac
     # Would a switch start now? The session script's own preflight, read only, by the files' ids (ONEIOS_CHECK_QUICK:
     # nothing hashed, an answer in a moment); the switch verb's preflight hashes every file as before.
-    if [ -f "$STAGE/oneios_switch.sh" ] && mine "$STAGE/oneios_switch.sh"; then
+    if [ "$ik_engine" = ikernel ] && { [ "$ik_has" = 0 ] || [ "$ik_gpu" = 0 ]; }; then
+        say "@@RESULT ready 0 iKernel needs a runtime with bin/ikernel and bin/ikernel-gpuhost"
+    elif [ -f "$STAGE/oneios_switch.sh" ] && mine "$STAGE/oneios_switch.sh"; then
         if [ -n "$T" ]; then
             exec 3>&1
             out=$(run_preflight env ONEIOS_CHECK_QUICK=1 ONEIOS_TEST_ROOT="$T" sh "$STAGE/oneios_switch.sh" --check)
@@ -1774,18 +1864,181 @@ do_restore_kernel() {
     say "@@OK restore kernel $bid (receipt logs/$name.log)"
 }
 
+require_unmounted_stage() {
+    for m in "$T/proc/1/mountinfo" "$T/proc/self/mountinfo"; do
+        [ -r "$m" ] || refuse "could not read $m"
+        mounted=$(awk -v s="${STAGE#$T}" '$5 == s || index($5, s "/") == 1 { print "mounted"; exit }' "$m") ||
+            refuse "could not read $m"
+        [ -z "$mounted" ] || refuse "something is mounted in the stage: restart the phone first"
+    done
+}
+
+# Tool output is data, not launcher protocol. Keep errors on one bounded line.
+ikernel_reason() {
+    printf '%s\n' "$1" | awk '
+        /^WARNING: linker: / { next }
+        /^error:|^oneios-tool phone ikernel:/ { text = "" }
+        NF { gsub(/[[:cntrl:]]/, " "); text = substr(text (text ? " " : "") $0, 1, 440) }
+        END { print text }
+    '
+}
+
+repair_failed() {
+    reason=$(ikernel_reason "$repair_log")
+    printf '@@REFUSED iKernel repair (%s): %s\n' "$1" "${reason:-no answer (exit $2)}"
+    exit "$EXIT_REFUSED"
+}
+
+# Keep case patterns outside command substitution for older /bin/sh parsers.
+ikernel_update_progress() {
+    last_step=
+    while IFS= read -r line; do
+        case "$line" in
+            "iKernel: downloading "*) echo "@@STEP Downloading iOS 27.3 from Apple…" >&3 ;;
+            *.dmg.aea:\ *%\ \(*MiB\))
+                pct=${line#*: }
+                pct=${pct%%%*}
+                case "$pct" in ''|*[!0-9]*) continue ;; esac
+                case "${line%%:*}" in
+                    141-82188-100.dmg.aea) file="iOS System" ;;
+                    141-81272-109.dmg.aea) file="iOS cryptex" ;;
+                    *) continue ;;
+                esac
+                if [ "$last_step" != "$file $pct" ]; then
+                    printf '@@STEP Downloading %s… %s%%\n' "$file" "$pct" >&3
+                    last_step="$file $pct"
+                fi ;;
+            "iKernel: verifying 24C69 "*) echo "@@STEP Verifying iOS 27.3…" >&3 ;;
+            "iKernel: preserving "*) echo "@@STEP Copying your iOS data…" >&3 ;;
+            "iKernel: checking copied iOS data"*) echo "@@STEP Checking the copy of your iOS data…" >&3 ;;
+            "iKernel: staged 24C69"*) echo "@@STEP Checking the new installation…" >&3 ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done
+}
+
+do_update_ikernel() {
+    [ $# -eq 0 ] || usage "update-ikernel"
+    stage_ok
+    session_open && refuse "an iOS session is running: return to One UI first"
+    require_unmounted_stage
+    say "@@STEP Checking the staged runtime and image…"
+    [ "$(conf_engine_read)" = ikernel ] || refuse "Select iKernel before updating native iOS."
+    mine "$STAGE/runtime/bin" && runtime_bin_present bin/oneios-tool ||
+        refuse "Update the OneiOS runtime first."
+    tool_check
+    ikernel_bins_ok
+    image_check
+    mine "$STAGE/image" && mine "$STAGE/image.conf" && [ "$(conf "$STAGE/image.conf" build)" = 24B156 ] ||
+        refuse "The iOS 27.3 update needs the original 24B156 image."
+
+    # Keep the tool's exit status through the progress pipe. Never relay raw
+    # tool output as a protocol line, even on download or validation failure.
+    exec 3>&1
+    report=$({
+        "$TOOL_BIN" phone ikernel update-v54 --local "$STAGE" </dev/null 2>&1
+        printf '\nexit=%s\n' "$?"
+    } | ikernel_update_progress)
+    exec 3>&-
+    checked=$(printf '%s\n' "$report" | sed '/^$/d' | tail -n 2)
+    if [ "$checked" != "iKernel: installed 24C69
+exit=0" ]; then
+        reason=$(ikernel_reason "$report")
+        printf '@@REFUSED iOS update failed. %s\n' "${reason:-Check the runtime and try again.}"
+        exit "$EXIT_REFUSED"
+    fi
+    say "@@RESULT native 24C69"
+    say "@@OK update-ikernel"
+}
+
+do_repair_ikernel() {
+    [ $# -eq 0 ] || usage "repair-ikernel"
+    stage_ok
+    session_open && refuse "an iOS session is running: return to One UI first"
+    require_unmounted_stage
+    say "@@STEP Checking the staged runtime and image…"
+    [ "$(conf_engine_read)" = ikernel ] || refuse "iKernel repair (check): select iKernel first"
+    mine "$STAGE/runtime/bin" && runtime_bin_present bin/oneios-tool ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    tool_check
+    ikernel_bins_ok
+    image_check
+    mine "$STAGE/image" && mine "$STAGE/image.conf" && [ "$(conf "$STAGE/image.conf" build)" = 24B156 ] ||
+        refuse "iKernel repair (check): this needs the original 24B156 image"
+
+    say "@@STEP Restoring supported firmware files…"
+    repair_log=$("$TOOL_BIN" phone ikernel prepare-v54 --local "$STAGE" --repair </dev/null 2>&1) ||
+        repair_failed restore "$?"
+    say "@@STEP Verifying the repaired iKernel files…"
+    repair_log=$("$TOOL_BIN" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
+        repair_failed verify "$?"
+    # A successful --check can also mean "needs preparation". Only accept ready.
+    checked=$(printf '%s\n' "$repair_log" | sed '/^WARNING: linker: /d')
+    [ "$checked" = "iKernel root ready" ] || repair_failed verify 0
+    say "@@OK repair-ikernel"
+}
+
+do_ikernel_storage() {
+    [ $# -eq 1 ] || usage "ikernel-storage show|auto|<GiB>"
+    case "$1" in
+        show) set -- ;;
+        auto) set -- --auto ;;
+        [1-9]*)
+            is_dec "$1" && [ ${#1} -le 10 ] || usage "ikernel-storage show|auto|<GiB>"
+            set -- --gib "$1" ;;
+        *) usage "ikernel-storage show|auto|<GiB>" ;;
+    esac
+    stage_ok
+    session_open && refuse "Return to One UI before managing iOS storage."
+    require_unmounted_stage
+    [ "$(conf_engine_read)" = ikernel ] || refuse "Select iKernel first."
+    mine "$STAGE/runtime/bin" && runtime_bin_present bin/oneios-tool ||
+        refuse "Install the latest OneiOS runtime to manage iOS storage."
+    tool_check
+    storage_log=$("$TOOL_BIN" phone ikernel storage --local "$STAGE" --json "$@" </dev/null 2>&1) || {
+        reason=$(ikernel_reason "$storage_log")
+        case "$reason" in
+            *"unknown"*storage*|*"unrecognized"*storage*|*"Usage:"*|*"usage:"*|'')
+                refuse "Update the OneiOS runtime to manage iOS storage." ;;
+        esac
+        printf '@@REFUSED %s\n' "$reason"
+        exit "$EXIT_REFUSED"
+    }
+    # Only pass one data record to the app. Never forward tool output as root commands.
+    storage_json=$(printf '%s\n' "$storage_log" | awk '
+        /^WARNING: linker: / { next }
+        /^\{.*\}$/ && !seen++ && length <= 490 { line = $0; next }
+        { bad = 1 }
+        END { if (!bad) print line }
+    ')
+    [ -n "$storage_json" ] || refuse "Update the OneiOS runtime to manage iOS storage."
+    printf '@@RESULT storage %s\n' "$storage_json"
+    say "@@OK ikernel-storage"
+}
+
 do_switch() {
-    [ $# -eq 2 ] || [ $# -eq 3 ] || usage "switch <versionCode> <ack> [hosted|takeover]"
+    [ $# -eq 2 ] || [ $# -eq 3 ] || [ $# -eq 4 ] || usage "switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel]"
     # The Android takeover's toggle (docs/oneios.md, "Android takeover"): only takeover is passed on; hosted, or no
-    # third word, passes nothing, so a session-mode= in the image's xnuhost.conf still decides.
+    # third word, passes nothing, so a session-mode= in xnuhost.conf still decides.
     SMODE=""
     case "${3:-hosted}" in hosted) ;; takeover) SMODE=takeover ;; *) usage "switch: the session mode is hosted or takeover" ;; esac
-    # (Exported only for the takeover: a hosted switch runs with exactly the environment it always had.)
-    [ -z "$SMODE" ] || { ONEIOS_SESSION_MODE=$SMODE; export ONEIOS_SESSION_MODE; }
+    ENG_ARG=""
+    if [ $# -eq 4 ]; then
+        case "$4" in xnu|ikernel) ENG_ARG=$4 ;; *) usage "switch: the engine is xnu or ikernel" ;; esac
+    fi
     is_dec "$1" || usage "switch versionCode '$1'"
     case "$2" in 1) ;; *) refuse "the experimental tick was not given" ;; esac
     stage_ok
     session_open && refuse "an iOS session is already running"
+    ENGINE=""
+    if [ "$ENG_ARG" = ikernel ] || { [ -z "$ENG_ARG" ] && [ "$(conf_engine_read)" = ikernel ]; }; then
+        ENGINE=ikernel
+        SMODE=takeover
+        ikernel_bins_ok
+    fi
+    # (Exported only for takeover / ikernel: a hosted XNU switch runs with exactly the environment it always had.)
+    [ -z "$SMODE" ] || { ONEIOS_SESSION_MODE=$SMODE; export ONEIOS_SESSION_MODE; }
+    [ -z "$ENGINE" ] || { ONEIOS_ENGINE=$ENGINE; export ONEIOS_ENGINE; }
     sync_runtime_scripts
     for f in oneios_switch.sh oneios_return.sh; do
         [ -f "$STAGE/$f" ] && mine "$STAGE/$f" || refuse "$f is not staged: set up again"
@@ -1809,15 +2062,29 @@ do_switch() {
     why=$(printf '%s\n' "$out" | sed -n 's/^PREFLIGHT REFUSED: //p' | head -n 1 | cut -c1-400)
     [ -z "$why" ] || refuse "$why"
     printf '%s\n' "$out" | grep -q '^PREFLIGHT OK$' || refuse "the preflight gave no answer: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
-    echo "=== OneOS app switch $(date '+%F %T') epoch $(date +%s) versionCode $1 ===" >> "$STAGE/switch.log"
+    # The detached process repeats preflight and may prepare V54 for several minutes.
+    # Tie the read-only log view to this attempt even if two launches share a second.
+    attempt="$(date +%s).$$"
+    offset=0
+    if [ -e "$STAGE/switch.log" ] || [ -L "$STAGE/switch.log" ]; then
+        log_plain "$STAGE/switch.log" || refuse "switch.log is not a plain file"
+        offset=$(stat -c %s "$STAGE/switch.log") || die "could not measure switch.log"
+        is_dec "$offset" || die "invalid switch.log size"
+    fi
+    printf '%s\n' "=== OneOS app switch $(date '+%F %T') epoch ${attempt%.*} versionCode $1 ===" \
+        "=== OneOS switch attempt $attempt ===" >>"$STAGE/switch.log" || die "could not write switch.log"
     # Out of the app's cgroup: the app dies when One UI's framework stops.
     echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
     for v in $(env | sed -n 's/^\(ONEIOS_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
     [ -z "$SMODE" ] || { ONEIOS_SESSION_MODE=$SMODE; export ONEIOS_SESSION_MODE; }
+    [ -z "$ENGINE" ] || { ONEIOS_ENGINE=$ENGINE; export ONEIOS_ENGINE; }
     # The app's versionCode (is_dec above), for xnuhost's versions: line (OneiOS docs/booter.md 2.9b).
     ONEIOS_APP_VERSION_CODE=$1; export ONEIOS_APP_VERSION_CODE
-    ONEIOS_APP=1 ONEIOS_ACK_EXPERIMENTAL=1 "$BB" nsenter -t 1 -m -- "$BB" setsid /system/bin/sh "$STAGE/oneios_switch.sh" \
-        </dev/null >>"$STAGE/switch.log" 2>&1 &
+    (
+        ONEIOS_APP=1 ONEIOS_ACK_EXPERIMENTAL=1 "$BB" nsenter -t 1 -m -- "$BB" setsid /system/bin/sh "$STAGE/oneios_switch.sh" ||
+            echo "!!! Switch launcher exited with status $?"
+    ) </dev/null >>"$STAGE/switch.log" 2>&1 &
+    say "@@RESULT switch-attempt $attempt $offset"
     say "@@OK switch"
 }
 
@@ -1839,11 +2106,7 @@ do_remove() {
     [ -e "$STAGE" ] || [ -L "$STAGE" ] || { say "@@OK remove nothing"; return; }
     stage_ok
     session_open && refuse "an iOS session is running: return to One UI first"
-    for m in "$T/proc/1/mountinfo" "$T/proc/self/mountinfo"; do
-        [ -r "$m" ] || refuse "could not read $m"
-        awk -v s="${STAGE#$T}" '$5 == s || index($5, s "/") == 1 { f = 1 } END { exit !f }' "$m" &&
-            refuse "something is mounted in the stage: restart the phone first"
-    done
+    require_unmounted_stage
     trash="$STAGE.trash-$(date +%s)"
     mv "$STAGE" "$trash" || die "could not move the stage aside"
     rm -rf "$trash" || die "could not delete $trash"
@@ -1906,6 +2169,7 @@ conf_take() { # <file>: stdin into <file>, CONF_MAX bytes at most
     is_dec "$c_n" && [ "$c_n" -le "$CONF_MAX" ] || refuse "the text is over $CONF_MAX bytes"
 }
 conf_install() { # <file>: becomes $STAGE/config/xnuhost.conf atomically (no manifest/image list changes)
+    CONF_CHANGED=0
     c_new=$1
     if [ ! -f "$c_new" ]; then
         [ ! -f "$CONF_LIVE" ] || die "could not read the new xnuhost.conf"
@@ -1930,6 +2194,7 @@ conf_install() { # <file>: becomes $STAGE/config/xnuhost.conf atomically (no man
     cp "$CONF_LIVE" "$CONF_W/xnuhost.conf" && own "$CONF_W/xnuhost.conf" 0600 || die "could not keep the copy"
     [ -n "$T" ] || sync
     SHOW_FRESH=
+    CONF_CHANGED=1
     say "@@RESULT conf installed $c_sha $c_bytes"
 }
 conf_work() { # CONF_W: root's folder with a copy of the live file (or empty when none exists yet)
@@ -1983,11 +2248,11 @@ conf_answer() { # <rc> <op>: the tool's answer to a change; 0 puts the copy in, 
     refuse "oneios-tool: usage: conf $2: $a_err"
 }
 do_conf() {
-    [ $# -eq 1 ] || usage "conf <load|show|check|set|unset|write|write-force|restore>"
+    [ $# -eq 1 ] || usage "conf <load|show|check|set|unset|write|write-force|restore|engine>"
     op=$1
     case "$op" in
-        load|show|check|set|unset|write|write-force|restore) ;;
-        *) usage "conf: '$op' is not load, show, check, set, unset, write, write-force or restore" ;;
+        load|show|check|set|unset|write|write-force|restore|engine) ;;
+        *) usage "conf: '$op' is not load, show, check, set, unset, write, write-force, restore or engine" ;;
     esac
     stage_ok
     CONF_DIR="$STAGE/config"
@@ -2092,6 +2357,63 @@ do_conf() {
                 mv -f "$CONF_W/plain.new-prev" "$CONF_W/plain.prev" || die "could not keep the file before"
                 conf_show_part
             fi ;;
+        engine)
+            conf_take "$CONF_W/in"
+            c_eng=$(tr -d '\r' < "$CONF_W/in" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
+            case "$c_eng" in
+                xnu|ikernel) ;;
+                *) refuse "engine '$c_eng' is not xnu or ikernel" ;;
+            esac
+            if [ "$c_eng" = ikernel ]; then
+                ikernel_bins_ok
+            fi
+            if [ -f "$CONF_LIVE" ]; then
+                cp "$CONF_LIVE" "$CONF_W/engine.prev" || die "could not keep the file before"
+            else
+                true > "$CONF_W/engine.prev" || die "could not keep the file before"
+            fi
+            awk -v mode="$c_eng" '
+                {
+                    line = $0
+                    sub(/\r$/, "", line)
+                    t = line
+                    sub(/^[ \t]+/, "", t)
+                    if (t != "" && substr(t, 1, 1) != "#") {
+                        eq = index(t, "=")
+                        if (eq > 1) {
+                            k = substr(t, 1, eq - 1)
+                            sub(/[ \t]+$/, "", k)
+                            if (k == "engine") next
+                            if (mode == "ikernel" && (k == "session-mode" || k == "ram" || k == "ram-percent" || k == "ram-session-reserve" || k == "ram-giveback")) next
+                        }
+                    }
+                    lines[++n] = line
+                }
+                END {
+                    while (n > 0 && lines[n] == "") n--
+                    for (i = 1; i <= n; i++) print lines[i]
+                }
+            ' "$CONF_W/engine.prev" > "$CONF_W/engine.new" || die "could not rewrite xnuhost.conf"
+            if [ "$c_eng" = ikernel ]; then
+                printf 'engine=ikernel\nsession-mode=takeover\n' >> "$CONF_W/engine.new" || die "could not write engine=ikernel"
+            elif image_engine_is_ikernel; then
+                printf 'engine=xnu\n' >> "$CONF_W/engine.new" || die "could not write engine=xnu"
+            fi
+            if [ ! -f "$CONF_LIVE" ] && [ ! -s "$CONF_W/engine.new" ]; then
+                say "@@RESULT conf unchanged"
+            else
+                conf_install "$CONF_W/engine.new"
+                if [ "$CONF_CHANGED" = 1 ]; then
+                    if [ "$CONF_MODE" = tool ]; then
+                        mv -f "$CONF_W/engine.prev" "$CONF_W/xnuhost.conf.bak" && own "$CONF_W/xnuhost.conf.bak" 0600 || die "could not keep the file before"
+                    else
+                        mv -f "$CONF_W/engine.prev" "$CONF_W/plain.prev" && own "$CONF_W/plain.prev" 0600 || die "could not keep the file before"
+                    fi
+                fi
+            fi
+            rm -f "$CONF_W/engine.prev" "$CONF_W/engine.new"
+            say "@@RESULT engine $c_eng"
+            conf_show_part ;;
     esac
     say "@@OK conf $op"
 }
@@ -2459,6 +2781,32 @@ do_logs() {
     say "@@OK logs"
 }
 
+# Independent of the switch process and its descriptors. Only the reader
+# times out. After the header the stream is log data, never reply commands.
+do_switchlog() {
+    [ $# -eq 1 ] && is_dec "$1" || usage "switchlog takes a byte offset"
+    stage_ok
+    log_path switch
+    log_plain "$F" || refuse "no plain switch.log on this phone"
+    size=$(stat -c %s "$F") || die "could not read switch.log"
+    is_dec "$size" && num_le "$1" "$size" || refuse "switch.log changed"
+    from=$(awk -v pos="$1" 'BEGIN { printf "%.0f", pos + 1 }')
+    say "@@OK switchlog"
+    # A block-buffered filter can hold back every line until timeout. Read
+    # complete events from the follower and emit each immediately as data.
+    LC_ALL=C
+    duration=300
+    [ -z "$T" ] || duration=3
+    timeout "$duration" tail -f -c "+$from" "$F" | {
+        left=$LOG_CHUNK_MAX
+        while IFS= read -r record; do
+            left=$((left - ${#record} - 3))
+            [ "$left" -ge 0 ] || break
+            printf '| %s\n' "$record" || break
+        done
+    }
+}
+
 do_logfile() {
     [ $# -eq 3 ] || usage "logfile takes a log, an end and a size"
     id=$1 end=$2 max=$3
@@ -2503,6 +2851,9 @@ case "$verb" in
     kbclean) do_kbclean "$@" ;;
     finish) do_finish "$@" ;;
     restore) do_restore_kernel "$@" ;;
+    repair-ikernel) do_repair_ikernel "$@" ;;
+    update-ikernel) do_update_ikernel "$@" ;;
+    ikernel-storage) do_ikernel_storage "$@" ;;
     switch) do_switch "$@" ;;
     return) do_return "$@" ;;
     remove) do_remove "$@" ;;
@@ -2510,6 +2861,7 @@ case "$verb" in
     uncheck) do_uncheck "$@" ;;
     checkfile) do_checkfile "$@" ;;
     logs) do_logs "$@" ;;
+    switchlog) do_switchlog "$@" ;;
     logfile) do_logfile "$@" ;;
     tool) do_tool "$@" ;;
     untool) do_untool "$@" ;;
@@ -2520,5 +2872,5 @@ case "$verb" in
     sapd-place) do_sapd_place "$@" ;;
     sapd-kit) do_sapd_kit "$@" ;;
     corefetch) do_corefetch "$@" ;;
-    *) usage "oneios_root.sh status|begin|receive|script|kbinput|kbcache|kbclean|finish|restore|switch|return|remove|check|uncheck|checkfile|logs|logfile|tool|untool|conf|corefp-place|patches|addon-merge|sapd-place|sapd-kit|corefetch" ;;
+    *) usage "oneios_root.sh status|begin|receive|script|kbinput|kbcache|kbclean|finish|restore|repair-ikernel|update-ikernel|ikernel-storage|switch|return|remove|check|uncheck|checkfile|logs|switchlog|logfile|tool|untool|conf|corefp-place|patches|addon-merge|sapd-place|sapd-kit|corefetch" ;;
 esac

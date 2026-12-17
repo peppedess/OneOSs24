@@ -4,6 +4,8 @@ package com.fahadali.oneos.core.model
 enum class OneiosFix {
     NONE,
     CHECK_AGAIN,
+    REPAIR_IKERNEL,
+    RUNTIME_ENGINE,
     GET_RUNTIME,
     DOWNLOAD_RUNTIME,
     IMPORT_RUNTIME,
@@ -27,6 +29,8 @@ data class OneiosMessage(
     val part: OneiosPart,
     val level: Level = Level.BLOCK,
     val detail: String = "",
+    /** The app has no specific interpretation. Offer the local reply instead of guessing at a fix. */
+    val unrecognized: Boolean = false,
 ) {
     val fixLabel: String? get() = OneiosPlain.label(fix)
     val isNextStep: Boolean get() = level == Level.INFO
@@ -40,6 +44,8 @@ object OneiosPlain {
     fun label(fix: OneiosFix): String? = when (fix) {
         OneiosFix.NONE -> null
         OneiosFix.CHECK_AGAIN -> "Check again"
+        OneiosFix.REPAIR_IKERNEL -> "Repair iKernel"
+        OneiosFix.RUNTIME_ENGINE -> "Runtime engine"
         OneiosFix.GET_RUNTIME -> "Get the runtime"
         OneiosFix.DOWNLOAD_RUNTIME -> "Download again"
         OneiosFix.IMPORT_RUNTIME -> "Choose the runtime file"
@@ -56,13 +62,79 @@ object OneiosPlain {
     private val BYTE_SIZE = Regex(" is [0-9]+ bytes, ")
     private val NOT_IN = Regex("^[^ ]+ is not in ")
     private val WARN_CODES = setOf("network", "changed", "heat", "battery")
+    private val REFUSAL_PREFIX = Regex("""^(?:(?:PREFLIGHT REFUSED|root refused):\s*)+""", RegexOption.IGNORE_CASE)
+    private val NATIVE_SPACE = Regex("""ikernel needs ([0-9]{1,4}) gib free on /data \(([0-9]{1,4}) gib available\)""")
+    private val OS_ERROR = Regex("""\bos error ([0-9]{1,3})\b""")
+    private val CONF_LINE = Regex(
+        """(?i)(?<![\w./-])(?:(?:${Regex.escape(OneiosSystem.STAGE)}/)?config/)?xnuhost\.conf(?:\s+line\s+|:\s*)(\d+)\b""",
+    )
+    private val IMAGE_CONF = Regex("""(?i)\b(?:image|overlay|userland|defaults?)\b[^\n]*xnuhost\.conf""")
+
+    /** Only a line in the user's settings can be corrected in Edit file. Never point it at image defaults. */
+    fun editableLine(detail: String): Int? {
+        if (!detail.contains("xnuhost.conf", ignoreCase = true) || IMAGE_CONF.containsMatchIn(detail)) return null
+        return CONF_LINE.find(detail)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..65536 }
+    }
+
+    // Native checks run before the switch, often before there's a session log. Keep the short card
+    // plain; the exact reply stays in [OneiosMessage.detail], which the failure dialog shows and
+    // its Copy error button puts on the clipboard so the user can share what actually failed.
+    private fun nativeRefusal(p: String, raw: String): OneiosMessage? {
+        fun problem(title: String, line: String, fix: OneiosFix = OneiosFix.CHECK_AGAIN, part: OneiosPart = OneiosPart.SWITCH) =
+            OneiosMessage(title, line, fix, part, detail = raw)
+        fun runtime(title: String, line: String) = problem(title, line, OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME)
+        NATIVE_SPACE.find(p)?.let {
+            val (need, available) = it.destructured
+            return problem("Not enough space for iKernel", "iKernel needs $need GiB free. You have $available GiB. Free up space in One UI, then check again.")
+        }
+        return when {
+            "--repair" in p && ("unexpected argument" in p || "unrecognized" in p || "unknown option" in p) ->
+                runtime("Update the runtime to repair iKernel", "Get the latest OneiOS runtime, then tap Repair iKernel again. Keep your iOS data.")
+            "ikernel needs a runtime with bin/ikernel" in p ->
+                runtime("iKernel components are missing", "iKernel and its GPU host must both be installed. Get the full runtime again, or select Hosted XNU.")
+            "ikernel needs the matching runtime" in p || "ikernel root check returned an unexpected result" in p ||
+                "running ikernel's native root check" in p || ("prepare-v54" in p && "unrecognized" in p) ->
+                runtime("iKernel setup tool unavailable", "Get the latest runtime for the matching iKernel setup tool, then check again.")
+            "incomplete ikernel guest kit" in p || "empty guest file" in p || "unverified runtime file" in p ||
+                "missing native reims files" in p || "empty reims " in p ->
+                runtime("iKernel guest files are incomplete", "Get the full runtime again to replace missing or unverified guest files. Keep your iOS data.")
+            "no cached v54 tree" in p || "wrong v54 firmware profile" in p || "wrong 24b156 device tree" in p ->
+                runtime("iKernel firmware profile unavailable", "Get the latest runtime with the 24B156 firmware profile, then check again.")
+            "automatic ikernel preparation needs" in p ->
+                problem("iKernel needs iOS build 24B156", "Select Hosted XNU under Runtime engine to keep this image, or prepare the 24B156 image for iKernel.")
+            "unexpected os.img size" in p || "unexpected systemos.img size" in p ||
+                ("unexpected 24b156" in p && "sha-256" in p) -> {
+                val file = if ("systemos.img" in p) "systemos.img" else "os.img"
+                val check = if ("sha-256" in p) "checksum" else "size"
+                problem("iOS image failed the $check check", "The $check of $file doesn't match build 24B156. Make or import the original 24B156 image again.",
+                    OneiosFix.IMPORT_IMAGE, OneiosPart.IMAGE)
+            }
+            "another ikernel preparation is running" in p ->
+                problem("iKernel setup is already running", "Keep One UI running until setup finishes, then check again.")
+            "previous native disks directory exists" in p ->
+                problem("Earlier iKernel data found", "Existing disks have no matching iKernel installation. Keep them and restore the original installation before retrying.")
+            "interrupted .ikernel-" in p || "rollback failed" in p && ".ikernel-" in p ->
+                problem("iKernel setup was interrupted", "Keep the existing iOS files. Review the switch log before repairing the installation.", OneiosFix.SESSION_LOGS)
+            "custom ikernel-root" in p || "ikernel-root must be" in p || "linked or non-directory ikernel root" in p ->
+                problem("Invalid iKernel folder", "In Switches, correct or clear the ikernel-root override. It must point to an existing, prepared folder.")
+            p.startsWith("ikernel repair (") ->
+                problem("iKernel repair stopped", "Keep your iOS files. Review the error and choose Hosted XNU under Runtime engine if needed.", OneiosFix.RUNTIME_ENGINE)
+            "incomplete ikernel root" in p ->
+                problem("iKernel installation is incomplete", "Tap to repair supported firmware files without erasing iOS data, or choose Hosted XNU under Runtime engine.", OneiosFix.REPAIR_IKERNEL)
+            "ikernel root is still missing" in p || "missing native launchd cache" in p || "unexpected ikernel devicetree" in p ->
+                problem("iKernel installation is incomplete", "Keep your iOS files. Review the error or choose Hosted XNU under Runtime engine.", OneiosFix.RUNTIME_ENGINE)
+            "ikernel preparation failed" in p ->
+                problem("iKernel setup failed", "Open Session logs and choose Switch to see which preparation step failed. Keep your iOS files.", OneiosFix.SESSION_LOGS)
+            else -> null
+        }
+    }
 
     /**
      * [problem] in plain words. [kind] names the package being staged (download/import) so damaged-file
      * messages name the right one; null for preflight, switch, return and remove.
      */
     fun refused(problem: String, kind: OneiosKind? = null): OneiosMessage {
-        val raw = problem.trim().removePrefix("PREFLIGHT REFUSED:").removePrefix("root refused:").trim()
+        val raw = problem.trim().replaceFirst(REFUSAL_PREFIX, "")
         val p = raw.lowercase()
         val label = kind?.label ?: "file"
         val part = when (kind) {
@@ -79,17 +151,21 @@ object OneiosPlain {
         fun m(title: String, line: String, fix: OneiosFix, at: OneiosPart, level: Level = Level.BLOCK) =
             OneiosMessage(title, line, fix, at, level, raw)
         val listCheck = LIST_CHECK.find(p)?.groupValues?.get(1)
+        val configLine = editableLine(raw)
+        nativeRefusal(p, raw)?.let { return it }
         return when {
-            p.isEmpty() -> m("Couldn't finish", "Root gave no reason. Check again; if it stays, open Session logs.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
+            p.isEmpty() -> m("Root returned no reason", "Check again. If no reason appears, open Session logs.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
             p.startsWith("usage:") || "for tests" in p || p.startsWith("test root") ->
-                m("Couldn't finish", "OneOS asked root something it doesn't take. Check again; if it stays, open Session logs.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
+                m("Root rejected the command", "Check that OneOS and the runtime are up to date, then check again.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
             "preflight gave no answer" in p ->
                 m("The last check gave no answer", "Check again. If it stays, open Session logs and look at the switch log.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
             p == "stopped" -> m("Stopped", "Nothing set up before was changed. Start again whenever you like.", again, part, Level.WARN)
+            "is still running. wait for it to finish" in p ->
+                m("Another task is running", "Wait for it to finish. Check again before repeating the step.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER, Level.WARN)
 
             // su timeout / refusal (OneiosJob.readStatus).
-            p.startsWith("root did not answer within") -> m("Root didn't answer", raw.substringAfter(". ").ifBlank { raw }, OneiosFix.CHECK_AGAIN, OneiosPart.PHONE)
-            p.startsWith("root was refused") -> m("Root isn't allowed for OneOS", raw.substringAfter(". ").ifBlank { raw }, OneiosFix.CHECK_AGAIN, OneiosPart.PHONE)
+            p.startsWith("root did not answer within") -> m("Root didn't answer", "Open your root manager (KernelSU, Magisk or APatch), allow root for OneOS, then check again.", OneiosFix.CHECK_AGAIN, OneiosPart.PHONE)
+            p.startsWith("root was refused") -> m("Root isn't allowed for OneOS", "Allow root for OneOS in your root manager (KernelSU, Magisk or APatch), then check again.", OneiosFix.CHECK_AGAIN, OneiosPart.PHONE)
 
             // Android takeover preflight (session-mode=takeover).
             p.startsWith("session-mode") && "not supported on this phone" in p ->
@@ -100,6 +176,14 @@ object OneiosPlain {
                 m("The takeover's CPU cap can't run here", "Its CPU or temperature files are missing on this phone. Switch without the Android takeover box.", OneiosFix.CHECK_AGAIN, OneiosPart.PHONE)
             p.startsWith("session-mode") && "is not hosted or takeover" in p ->
                 m("The session mode is not one OneOS knows", "session-mode= in the image's xnuhost.conf is hosted or takeover. Fix the image's setting, then check again.", OneiosFix.CHECK_AGAIN, OneiosPart.IMAGE)
+
+            // Native iKernel engine preflight and root checks (engine=ikernel).
+            "no bin/ikernel" in p || ("bin/ikernel" in p && ("missing" in p || "not the file" in p || "not executable" in p)) ->
+                m("This runtime has no iKernel", "The staged runtime lacks bin/ikernel. Switch back to Hosted XNU, or get a runtime built with iKernel.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME)
+            "engine=ikernel" in p && "display=drm" in p ->
+                m("iKernel needs DRM takeover display", "Remove display=shm from xnuhost.conf so iKernel can use DRM takeover.", OneiosFix.CHECK_AGAIN, OneiosPart.SWITCH)
+            p.startsWith("engine") && ("not xnu or ikernel" in p || "is not supported" in p) ->
+                m("The runtime engine setting is invalid", "engine= in xnuhost.conf must be xnu or ikernel. Fix it in Switches, then check again.", OneiosFix.CHECK_AGAIN, OneiosPart.SWITCH)
 
             // App assets & root script delivery.
             "not the pinned one" in p || "not the pinned ones" in p ->
@@ -128,19 +212,24 @@ object OneiosPlain {
             // Not set up yet (next step, not a fault).
             "oneios is not set up on this phone" in p || "no oneios runtime is staged" in p ->
                 m("Get the OneiOS runtime", "It holds xnuhost, the program that runs iOS. Download it from OneiOS's releases, or use your own file.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME, Level.INFO)
-            "this runtime has no bin/oneios-tool" in p || ("no image corefp-place" in p) ||
-                "bin/oneios-tool is not the file that was staged" in p ->
-                m("Get a newer OneiOS runtime", "The FairPlay kit needs bin/oneios-tool from a newer runtime. Get the runtime again, then put the kit in.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME)
+            "this runtime has no bin/oneios-tool" in p || "no image corefp-place" in p ||
+                "bin/oneios-tool is not the file that was staged" in p || "carries no pairing files" in p ||
+                "reads pairing files of format" in p || "carries no kernel" in p ->
+                m("Get a newer OneiOS runtime", "Get the full runtime for this iOS build, then try the step again.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME)
             "needs a newer runtime" in p ->
                 m("Get a newer OneiOS runtime", "The staged runtime's oneios-tool cannot do this yet. Get a newer OneiOS runtime, then try again.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME)
-            "the patch list" in p ->
+            "half in place" in p ->
+                m("The update stopped partway through", "Do not switch yet. Check the staged files, then open Patches to see what still needs to be installed.", OneiosFix.CHECK_AGAIN, OneiosPart.IMAGE)
+            "the patch list" in p || "patch list could not be read" in p ->
                 m("The patch list didn't load", "The staged runtime's oneios-tool stopped with a reason. Check again; if it stays, open Session logs.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
             "the runtime add-on" in p || "the sapd placement" in p || "the sapd kit" in p ->
                 m("The pieces didn't go in", "The staged runtime's oneios-tool stopped with a reason, and the image set is as it was. Check again; if it stays, open Session logs.", OneiosFix.CHECK_AGAIN, OneiosPart.IMAGE)
-            "no ios image set is staged" in p ->
-                m("Make your iOS image", "This phone downloads iOS 27.0.1 from Apple and builds it itself. Or choose an image set you have.", OneiosFix.IMPORT_IMAGE, OneiosPart.IMAGE, Level.INFO)
-            "no image set is staged" in p ->
-                m("Make your iOS image", "This phone downloads iOS 27.0.1 from Apple and builds it itself. Or choose an image set you have.", OneiosFix.IMPORT_IMAGE, OneiosPart.IMAGE, Level.INFO)
+            "no ios image set is staged" in p || "no image set is staged" in p ->
+                m("Make your iOS image", "Download iOS from Apple on this phone, or choose an image set you have.", OneiosFix.IMPORT_IMAGE, OneiosPart.IMAGE, Level.INFO)
+            p.startsWith("corefp none") || p.startsWith("corefetch none") ->
+                m("FairPlay kit unavailable", "Check that Apple Music supports this phone. Open Patches to review the missing kit and choose a source.", OneiosFix.CHECK_AGAIN, OneiosPart.IMAGE)
+            p.startsWith("kit none") || p.startsWith("sapd none") || p.startsWith("addon none") ->
+                m("No matching add-on files", "Check the runtime and iOS build in OneiOS. Get a matching runtime, then read the patch list again.", OneiosFix.GET_RUNTIME, OneiosPart.IMAGE)
             "no installed apple music package at" in p ->
                 m("Apple Music is not installed", "Install Apple Music, open it once, then put the FairPlay kit in.", OneiosFix.CHECK_AGAIN, OneiosPart.IMAGE)
             "the fairplay kit" in p || "the apple music fetch" in p ->
@@ -169,6 +258,12 @@ object OneiosPlain {
                 m("An iOS session is still open", "Go back to One UI first. If Back to One UI does nothing, restart your phone.", OneiosFix.BACK_TO_ONE_UI, OneiosPart.SWITCH)
             "never returned" in p || "restart the phone" in p || "framework is not running" in p || "surfaceflinger is not running" in p ->
                 m("Restart your phone first", "An earlier session or return didn't finish. Restart your phone, then check again.", OneiosFix.NONE, OneiosPart.SWITCH)
+            "xnuhost.conf" in p && IMAGE_CONF.containsMatchIn(p) ->
+                m("Check the image settings", "The setting comes from the image. Check the original image defaults before importing a corrected image.", OneiosFix.CHECK_AGAIN, OneiosPart.IMAGE)
+            configLine != null ->
+                m("Check the runtime settings", "Open Edit file, review line $configLine, save the correction and check again.", OneiosFix.CHECK_AGAIN, OneiosPart.SWITCH)
+            "xnuhost.conf" in p ->
+                m("Check the runtime settings", "Open Switches and check xnuhost.conf for the setting in the error. Save your correction, then check again.", OneiosFix.CHECK_AGAIN, OneiosPart.SWITCH)
             "xnuhost" in p ->
                 m("This runtime can't start iOS", "Its xnuhost is missing, or not a program for this phone. Get the runtime again.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME)
             "mount namespace" in p ->
@@ -205,6 +300,10 @@ object OneiosPlain {
             )
 
             // Runtime download.
+            "no space left on device" in p || "enospc" in p ->
+                m("Storage is full", "Free up space in One UI, then try again.", OneiosFix.CHECK_AGAIN, part)
+            "github answered 429" in p || "could not be downloaded (429)" in p ->
+                m("Too many download requests", "Wait before downloading again, or choose a verified runtime file you already have.", OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME, Level.WARN)
             "no connection to github" in p -> m("No connection", "Connect to the internet, then download again.", OneiosFix.DOWNLOAD_RUNTIME, OneiosPart.RUNTIME, Level.WARN)
             "has not published a release" in p ->
                 m("No runtime to download yet", "OneiOS has no release yet. If you built a runtime yourself, choose its file.", OneiosFix.IMPORT_RUNTIME, OneiosPart.RUNTIME, Level.WARN)
@@ -232,7 +331,9 @@ object OneiosPlain {
                 else "Choose a oneios-runtime-…-arm64.tar.zst file.",
                 pick, part,
             )
-            "cannot be opened" in p || "ioexception" in p -> m("Couldn't read the file", "Choose the file again.", pick, part)
+            kind != null && ("cannot be opened" in p || "ioexception" in p || "content://" in p) ->
+                m("Couldn't read the file", "Choose the file again. If it is in cloud storage, save a local copy first.", pick, part)
+            "cannot be opened" in p -> m("Couldn't read the file", "Check the file and its permissions, then select it again.", OneiosFix.CHECK_AGAIN, part)
             p.startsWith("failed:") -> m("Root couldn't write the files", "Check that the phone has free space, then try again.", again, part)
 
             // Kernel update activation / restore.
@@ -247,7 +348,44 @@ object OneiosPlain {
                 "run update the kernel" in p ->
                 m("The phone-built kernel isn't ready", "Tap Update the kernel: it gets Apple's kernelcache from Apple and builds the kernel. Then activate it.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
 
-            else -> m("Couldn't finish", "Something didn't check out. Check again; if it stays, open Session logs.", OneiosFix.CHECK_AGAIN, OneiosPart.OTHER)
+            "permission denied" in p || "operation not permitted" in p ->
+                m("Access denied", "Check OneOS root access and the installed files' permissions before trying again.", OneiosFix.CHECK_AGAIN, part)
+            "read-only file system" in p -> m("Storage is read-only", "The phone couldn't write the files. Check the storage and root setup before retrying.", OneiosFix.CHECK_AGAIN, part)
+            else -> {
+                val title = when {
+                    "ikernel" in p -> "iKernel check failed"
+                    kind == OneiosKind.RUNTIME -> "Runtime setup failed"
+                    kind == OneiosKind.IMAGE -> "iOS image setup failed"
+                    else -> "OneiOS reported an error"
+                }
+                val code = OS_ERROR.find(p)?.groupValues?.get(1)?.let { "System error $it. " }.orEmpty()
+                m(title, code + "Check Session logs for this step. Copy it with the error if you report the problem.", OneiosFix.SESSION_LOGS, part)
+                    .copy(unrecognized = true)
+            }
+        }
+    }
+
+    /** A read-only CPU, file check or log request, including startup failures before the first event. */
+    fun tool(view: OneiosToolFlow, startup: String? = null): OneiosMessage? {
+        if (startup != null) return refused(startup)
+        val end = view.end ?: return null
+        if (end == OneiosToolFlow.End.OK) return null
+        val raw = listOfNotNull(view.cmd, view.code, view.text).filter { it.isNotBlank() }.joinToString(": ")
+        fun m(title: String, line: String, fix: OneiosFix = OneiosFix.NONE) =
+            OneiosMessage(title, line, fix, OneiosPart.OTHER, detail = raw)
+        return when {
+            end == OneiosToolFlow.End.CANCELLED -> m("Stopped", "Run the check again when you are ready.")
+            end == OneiosToolFlow.End.LOST -> m("The tool stopped responding", "Check root access for OneOS, then resume the request.")
+            !view.plainTitle.isNullOrBlank() && !view.plainLine.isNullOrBlank() -> m(view.plainTitle, view.plainLine)
+            view.code == "unknown" || view.code == "not-ported" ->
+                m("This runtime cannot do that yet", "Get the latest OneiOS runtime and run the check again.", OneiosFix.GET_RUNTIME)
+            view.code == "not-found" && view.cmd == OneiosTool.Cmd.SUMS ->
+                m("Missing files", "Check which runtime and image are installed on the OneiOS page, then run the check again.")
+            view.code == "not-found" && view.cmd in setOf(OneiosTool.Cmd.LOG, OneiosTool.Cmd.LOG_LIST, OneiosTool.Cmd.IOSLOG_SHOW, OneiosTool.Cmd.IOSLOG_BOOTS) ->
+                m("Log unavailable", "Open Session logs and check that the session is still listed.", OneiosFix.SESSION_LOGS)
+            view.code == "mismatch" -> m("File verification failed", "Check the file name below. Get a verified copy of the affected runtime or image before switching.")
+            view.code == "session" -> m("An iOS session is open", "Return to One UI before running the check again.")
+            else -> m("The tool could not finish", "Check the command and error below. If it happens again, copy the error into a report.")
         }
     }
 
