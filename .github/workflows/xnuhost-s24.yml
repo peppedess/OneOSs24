@@ -1,0 +1,96 @@
+# xnuhost per il Galaxy S24 Exynos (Xclipse 940): OneiOS ufficiale a un tag, più le patch di s24/.
+#   - il guest vede DRM 3.49 (il Mesa di iOS rifiuta il 3.42 del kernel Samsung);
+#   - ram-heap: la user fence del guest passa da un BO host di una pagina (amdgpu la accetta solo così).
+# Pubblica xnuhost e gpuctl (statici, strippati) come prerelease xnuhost-s24-<tag>-<run>.
+name: xnuhost S24
+
+on:
+  workflow_dispatch:
+    inputs:
+      oneios_tag:
+        description: "Tag di akshaynexus/OneiOS"
+        default: "v0.1.93"
+  push:
+    branches: [oneios]
+    paths:
+      - "s24/**"
+      - ".github/workflows/xnuhost-s24.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TAG: ${{ inputs.oneios_tag || 'v0.1.93' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: OneiOS ${{ env.TAG }}
+        run: git clone --depth 1 --branch "$TAG" https://github.com/akshaynexus/OneiOS oneios
+
+      - name: Patch S24
+        working-directory: oneios
+        run: |
+          set -euo pipefail
+          p="$GITHUB_WORKSPACE/fork/s24/xnuhost-${TAG#v}.patch"
+          [ -f "$p" ] || { echo "nessuna patch per $TAG: $p"; exit 1; }
+          git apply --check "$p" && git apply "$p"
+          git diff --stat
+
+      - name: virglrenderer (drm2kgsl, come la release)
+        working-directory: oneios
+        run: scripts/setup/get-references.sh virglrenderer
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+          add-to-path: false
+
+      - name: Rust per aarch64-linux-android
+        run: rustup target add aarch64-linux-android
+
+      - name: Test gpu3d_amdgpu (host)
+        working-directory: oneios/runtime
+        run: cargo test -p xnuhost --lib --locked gpu3d_amdgpu
+
+      - name: Build xnuhost e gpuctl (statici)
+        working-directory: oneios/runtime
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+          VIRGL: ${{ github.workspace }}/oneios/external/virglrenderer
+          CARGO_TARGET_DIR: target/android-static
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-linux-android \
+            --config 'target.aarch64-linux-android.rustflags=["-C","target-feature=+crt-static"]' \
+            -p xnuhost --bin xnuhost --bin gpuctl
+
+      - name: Strip e verifica
+        run: |
+          set -euo pipefail
+          S="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          B=oneios/runtime/target/android-static/aarch64-linux-android/release
+          mkdir -p out
+          "$S" -o out/xnuhost "$B/xnuhost"
+          "$S" -o out/gpuctl "$B/gpuctl"
+          strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
+          strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
+          strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
+          file out/xnuhost out/gpuctl
+          (cd out && sha256sum xnuhost gpuctl > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          t="xnuhost-s24-${TAG#v}-${{ github.run_number }}"
+          gh release create "$t" out/xnuhost out/gpuctl out/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --prerelease --target "$GITHUB_SHA" --title "xnuhost S24 per OneiOS $TAG (#${{ github.run_number }})" \
+            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch: DRM 3.49 per il guest, user fence in un BO host di una pagina (ram-heap)."
