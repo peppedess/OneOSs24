@@ -1,5 +1,5 @@
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
-index 1445939..45adbb4 100644
+index 1445939..2f3da37 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
 +++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
 @@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
@@ -108,7 +108,7 @@ index 1445939..45adbb4 100644
      pub marketing: String,
  }
  
-@@ -205,6 +290,73 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
+@@ -205,6 +290,76 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
      }
  }
  
@@ -147,10 +147,13 @@ index 1445939..45adbb4 100644
 +/// draws (fences retired after 6-60 s, 2026-12-18, once Mesa 0008 let them compile), so an Xclipse saying 10.x is
 +/// told 11.0. [`GUEST_GFX_ENV`] sets it outright ("11.0") or keeps the host's ("host").
 +pub fn guest_gfx(d: &InfoDevice, host: (u32, u32)) -> Option<(u32, u32)> {
-+    // ... or the file /data/local/tmp/oneios/config/s24-gfx (no env var reaches xnuhost from xnuhost.conf)
-+    let v = std::env::var(GUEST_GFX_ENV)
-+        .ok()
-+        .or_else(|| std::fs::read_to_string("/data/local/tmp/oneios/config/s24-gfx").ok());
++    // ... or the file <stage>/config/s24-gfx (no env var reaches xnuhost from xnuhost.conf)
++    let v = std::env::var(GUEST_GFX_ENV).ok().or_else(|| {
++        // the stage is /data inside xnuhost's own view (config.rs: separate_config_path)
++        ["/data/config/s24-gfx", "/data/local/tmp/oneios/config/s24-gfx"]
++            .iter()
++            .find_map(|p| std::fs::read_to_string(p).ok())
++    });
 +    if let Some(v) = v {
 +        let v = v.trim();
 +        if v == "host" || v == "off" {
@@ -182,7 +185,7 @@ index 1445939..45adbb4 100644
  /// Reads the node's figures (as virglrenderer's amdgpu_renderer_probe and amdgpu_renderer_create read them through
  /// libdrm) and builds the DRM capset of K1.
  pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
-@@ -285,7 +437,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -285,7 +440,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
      }
      // The header and the rest of u.amdgpu.
      le::put_u32(&mut c, cap::VERSION_MAJOR, version[0] as u32);
@@ -192,7 +195,7 @@ index 1445939..45adbb4 100644
      le::put_u32(&mut c, cap::VERSION_PATCHLEVEL, version[2] as u32);
      le::put_u32(&mut c, cap::CONTEXT_TYPE, cap::CONTEXT_AMDGPU);
      le::put_u32(&mut c, cap::ADDRESS32_HI, address32_hi(&d));
-@@ -326,7 +479,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -326,7 +482,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
      if timelines == 0 {
          return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
      }
@@ -214,7 +217,7 @@ index 1445939..45adbb4 100644
  }
  
  /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
-@@ -406,6 +572,8 @@ struct Ring {
+@@ -406,6 +575,8 @@ struct Ring {
  }
  
  struct Context {
@@ -223,7 +226,7 @@ index 1445939..45adbb4 100644
      fd: OwnedFd,
      name: String,
      /// the response shmem: its resource, offset in the pool and size
-@@ -416,6 +584,8 @@ struct Context {
+@@ -416,6 +587,8 @@ struct Context {
      rings: Vec<Ring>,
      /// ram-heap: this context's imports of the RAM's dma-bufs, by chunk (each imported once, on first use)
      ram: HashMap<u32, u32>,
@@ -232,7 +235,7 @@ index 1445939..45adbb4 100644
  }
  
  #[derive(Default)]
-@@ -529,13 +699,27 @@ impl Amdgpu {
+@@ -529,13 +702,27 @@ impl Amdgpu {
              format!("guest pages in udmabufs of up to {} MiB and {} runs", chunk_bytes >> 20, chunk_runs)
          };
          let d = &probe.dev;
@@ -261,7 +264,7 @@ index 1445939..45adbb4 100644
                  probe.driver,
                  probe.version[0],
                  probe.version[1],
-@@ -708,6 +892,9 @@ impl Amdgpu {
+@@ -708,6 +895,9 @@ impl Amdgpu {
              arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
          };
          let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
@@ -271,7 +274,7 @@ index 1445939..45adbb4 100644
          if r < 0 && q.query == AMDGPU_INFO_MEMORY {
              let mut vg = InfoVramGtt::default();
              if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
-@@ -885,8 +1072,10 @@ impl Amdgpu {
+@@ -885,8 +1075,10 @@ impl Amdgpu {
  
      fn cs_submit_now(&self, c: &mut Context, req: &[u8], len: usize) -> Result<(), Errno> {
          let (ctx_id, n, ring_idx) = (le::u32(req, CS_CTX_ID), le::u32(req, CS_NUM_CHUNKS), le::u32(req, CS_RING_IDX));
@@ -283,7 +286,7 @@ index 1445939..45adbb4 100644
              Err(Errno(libc::EINVAL))
          };
          if n > CS_MAX_NUM_CHUNKS {
-@@ -963,6 +1152,31 @@ impl Amdgpu {
+@@ -963,6 +1155,31 @@ impl Amdgpu {
                          return bad(format!("user fence: no resource {res} or offset {offset} outside it"));
                      };
                      let at = p.base + (offset - p.offset);
@@ -315,7 +318,7 @@ index 1445939..45adbb4 100644
                      if at > u32::MAX as u64 {
                          return bad(format!("user fence offset {at} over 32 bits"));
                      }
-@@ -1193,6 +1407,52 @@ impl Amdgpu {
+@@ -1193,6 +1410,52 @@ impl Amdgpu {
          Ok(Some(rsp))
      }
  
@@ -368,7 +371,7 @@ index 1445939..45adbb4 100644
      fn query_fence(&self, c: &Context, req: &[u8]) -> Result<Option<Rsp>, Errno> {
          let mut rsp = self.rsp(c, req, QF_RSP_SIZE)?;
          let id = le::u32(req, QF_CTX_ID);
-@@ -1220,6 +1480,7 @@ impl Amdgpu {
+@@ -1220,6 +1483,7 @@ impl Amdgpu {
          };
          let mut w = WaitCs { handle: fence, timeout: deadline, ip_type: ip, ip_instance: inst, ring, ctx_id: id };
          let r = call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_WAIT_CS, &mut w);
@@ -376,7 +379,7 @@ index 1445939..45adbb4 100644
          rsp.set_ret(neg(r));
          if r.is_ok() && w.handle == 0 {
              le::put_u32(&mut rsp.0, RSP, 1); // out.status 0: done
-@@ -1465,6 +1726,7 @@ impl Gpu3d for Amdgpu {
+@@ -1465,6 +1729,7 @@ impl Gpu3d for Amdgpu {
          st.ctx.insert(
              id,
              Context {
@@ -384,7 +387,7 @@ index 1445939..45adbb4 100644
                  fd,
                  name,
                  shmem: None,
-@@ -1473,6 +1735,7 @@ impl Gpu3d for Amdgpu {
+@@ -1473,6 +1738,7 @@ impl Gpu3d for Amdgpu {
                  amd: HashSet::new(),
                  rings: vec![Ring::default(); self.probe.timelines as usize],
                  ram: HashMap::new(),
