@@ -1,5 +1,5 @@
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
-index 1445939..f4c27f7 100644
+index 1445939..a14d938 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
 +++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
 @@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
@@ -108,7 +108,7 @@ index 1445939..f4c27f7 100644
      pub marketing: String,
  }
  
-@@ -205,6 +290,71 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
+@@ -205,6 +290,69 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
      }
  }
  
@@ -143,10 +143,9 @@ index 1445939..f4c27f7 100644
 +/// 940, RDNA3) says GFX 10.0 in AMDGPU_INFO_HW_IP_INFO (2026-12-17), and the guest's Mesa (0007) then takes the chip
 +/// for a Rembrandt (GFX10_3): its shaders are compiled for the wrong ISA, and radeonsi's own lowering crashes on an
 +/// argument GFX10_3 never declares (chronod, SIGSEGV at 0x14 in nir_builder_alu_instr_finish_and_insert). The A56's
-+/// Xclipse 540, also RDNA3 and family 147, says 11.x. Telling the S24's guest 11.0 (2026-12-18) made radeonsi take it
-+/// for a Phoenix, but the crash stayed (it is the AIR front end's index-only texture instructions, not the GFX level)
-+/// and command buffers began not to finish: so the host's version is kept unless [`GUEST_GFX_ENV`] says otherwise
-+/// ("11.0"; "host" or unset keeps it).
++/// Xclipse 540, also RDNA3 and family 147, says 11.x. With GFX10_3 shaders the S24's GPU did not finish textured
++/// draws (fences retired after 6-60 s, 2026-12-18, once Mesa 0008 let them compile), so an Xclipse saying 10.x is
++/// told 11.0. [`GUEST_GFX_ENV`] sets it outright ("11.0") or keeps the host's ("host").
 +pub fn guest_gfx(d: &InfoDevice, host: (u32, u32)) -> Option<(u32, u32)> {
 +    if let Ok(v) = std::env::var(GUEST_GFX_ENV) {
 +        let v = v.trim();
@@ -159,8 +158,7 @@ index 1445939..f4c27f7 100644
 +            }
 +        }
 +    }
-+    let _ = (d, host);
-+    None
++    (d.family == AMDGPU_FAMILY_XCLIPSE && host.0 == 10).then_some((11, 0))
 +}
 +
 +/// Rewrites a drm_amdgpu_info_hw_ip answer of the GFX or COMPUTE IP to the version the guest is told.
@@ -180,7 +178,7 @@ index 1445939..f4c27f7 100644
  /// Reads the node's figures (as virglrenderer's amdgpu_renderer_probe and amdgpu_renderer_create read them through
  /// libdrm) and builds the DRM capset of K1.
  pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
-@@ -285,7 +435,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -285,7 +433,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
      }
      // The header and the rest of u.amdgpu.
      le::put_u32(&mut c, cap::VERSION_MAJOR, version[0] as u32);
@@ -190,7 +188,7 @@ index 1445939..f4c27f7 100644
      le::put_u32(&mut c, cap::VERSION_PATCHLEVEL, version[2] as u32);
      le::put_u32(&mut c, cap::CONTEXT_TYPE, cap::CONTEXT_AMDGPU);
      le::put_u32(&mut c, cap::ADDRESS32_HI, address32_hi(&d));
-@@ -326,7 +477,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -326,7 +475,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
      if timelines == 0 {
          return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
      }
@@ -212,7 +210,7 @@ index 1445939..f4c27f7 100644
  }
  
  /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
-@@ -406,6 +570,8 @@ struct Ring {
+@@ -406,6 +568,8 @@ struct Ring {
  }
  
  struct Context {
@@ -221,7 +219,7 @@ index 1445939..f4c27f7 100644
      fd: OwnedFd,
      name: String,
      /// the response shmem: its resource, offset in the pool and size
-@@ -416,6 +582,8 @@ struct Context {
+@@ -416,6 +580,8 @@ struct Context {
      rings: Vec<Ring>,
      /// ram-heap: this context's imports of the RAM's dma-bufs, by chunk (each imported once, on first use)
      ram: HashMap<u32, u32>,
@@ -230,7 +228,7 @@ index 1445939..f4c27f7 100644
  }
  
  #[derive(Default)]
-@@ -529,13 +697,27 @@ impl Amdgpu {
+@@ -529,13 +695,27 @@ impl Amdgpu {
              format!("guest pages in udmabufs of up to {} MiB and {} runs", chunk_bytes >> 20, chunk_runs)
          };
          let d = &probe.dev;
@@ -259,7 +257,7 @@ index 1445939..f4c27f7 100644
                  probe.driver,
                  probe.version[0],
                  probe.version[1],
-@@ -708,6 +890,9 @@ impl Amdgpu {
+@@ -708,6 +888,9 @@ impl Amdgpu {
              arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
          };
          let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
@@ -269,7 +267,7 @@ index 1445939..f4c27f7 100644
          if r < 0 && q.query == AMDGPU_INFO_MEMORY {
              let mut vg = InfoVramGtt::default();
              if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
-@@ -885,8 +1070,10 @@ impl Amdgpu {
+@@ -885,8 +1068,10 @@ impl Amdgpu {
  
      fn cs_submit_now(&self, c: &mut Context, req: &[u8], len: usize) -> Result<(), Errno> {
          let (ctx_id, n, ring_idx) = (le::u32(req, CS_CTX_ID), le::u32(req, CS_NUM_CHUNKS), le::u32(req, CS_RING_IDX));
@@ -281,7 +279,7 @@ index 1445939..f4c27f7 100644
              Err(Errno(libc::EINVAL))
          };
          if n > CS_MAX_NUM_CHUNKS {
-@@ -963,6 +1150,31 @@ impl Amdgpu {
+@@ -963,6 +1148,31 @@ impl Amdgpu {
                          return bad(format!("user fence: no resource {res} or offset {offset} outside it"));
                      };
                      let at = p.base + (offset - p.offset);
@@ -313,7 +311,7 @@ index 1445939..f4c27f7 100644
                      if at > u32::MAX as u64 {
                          return bad(format!("user fence offset {at} over 32 bits"));
                      }
-@@ -1193,6 +1405,52 @@ impl Amdgpu {
+@@ -1193,6 +1403,52 @@ impl Amdgpu {
          Ok(Some(rsp))
      }
  
@@ -366,7 +364,7 @@ index 1445939..f4c27f7 100644
      fn query_fence(&self, c: &Context, req: &[u8]) -> Result<Option<Rsp>, Errno> {
          let mut rsp = self.rsp(c, req, QF_RSP_SIZE)?;
          let id = le::u32(req, QF_CTX_ID);
-@@ -1220,6 +1478,7 @@ impl Amdgpu {
+@@ -1220,6 +1476,7 @@ impl Amdgpu {
          };
          let mut w = WaitCs { handle: fence, timeout: deadline, ip_type: ip, ip_instance: inst, ring, ctx_id: id };
          let r = call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_WAIT_CS, &mut w);
@@ -374,7 +372,7 @@ index 1445939..f4c27f7 100644
          rsp.set_ret(neg(r));
          if r.is_ok() && w.handle == 0 {
              le::put_u32(&mut rsp.0, RSP, 1); // out.status 0: done
-@@ -1465,6 +1724,7 @@ impl Gpu3d for Amdgpu {
+@@ -1465,6 +1722,7 @@ impl Gpu3d for Amdgpu {
          st.ctx.insert(
              id,
              Context {
@@ -382,7 +380,7 @@ index 1445939..f4c27f7 100644
                  fd,
                  name,
                  shmem: None,
-@@ -1473,6 +1733,7 @@ impl Gpu3d for Amdgpu {
+@@ -1473,6 +1731,7 @@ impl Gpu3d for Amdgpu {
                  amd: HashSet::new(),
                  rings: vec![Ring::default(); self.probe.timelines as usize],
                  ram: HashMap::new(),
@@ -404,7 +402,7 @@ index 393e4da..cc90ff6 100644
          if let Some(r) = r {
              r(ctx, ring, fence);
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs b/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
-index d55d2a7..ac1cd55 100644
+index d55d2a7..2bed741 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
 +++ b/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
 @@ -516,9 +516,8 @@ fn heap_mode_imports_the_ram_dma_buf_once_per_context() {
@@ -419,7 +417,7 @@ index d55d2a7..ac1cd55 100644
      // A surface in two contexts: each imports the RAM once, and unref keeps the shared handle for the context.
      let e = [Entry::new(RAM_PHYS + 400 * PAGE, PAGE as u32)];
      g.create_blob(0, 7, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_GUEST_HANDLE, 0, PAGE, &e).unwrap();
-@@ -1379,3 +1378,32 @@ fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
+@@ -1379,3 +1378,35 @@ fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
      selftest::run(st, NODE, false, log_line).unwrap();
      assert!(said("device 0x73a0"));
  }
@@ -439,9 +437,12 @@ index d55d2a7..ac1cd55 100644
 +}
 +
 +#[test]
-+fn the_guest_gfx_is_the_hosts_unless_asked() {
-+    let d = InfoDevice { family: AMDGPU_FAMILY_XCLIPSE, ..Default::default() };
-+    assert_eq!(guest_gfx(&d, (10, 0)), None);
++fn an_xclipse_saying_gfx_10_is_told_gfx_11() {
++    let mut d = InfoDevice { family: AMDGPU_FAMILY_XCLIPSE, ..Default::default() };
++    assert_eq!(guest_gfx(&d, (10, 0)), Some((11, 0)));
++    assert_eq!(guest_gfx(&d, (11, 0)), None, "an Xclipse saying 11.x keeps it");
++    d.family = 0x92;
++    assert_eq!(guest_gfx(&d, (10, 3)), None, "a Rembrandt keeps its 10.3");
 +    let mut v = vec![0u8; 32];
 +    le::put_u32(&mut v, 0, 10);
 +    le::put_u32(&mut v, 28, 10 << 16);
