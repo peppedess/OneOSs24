@@ -58,7 +58,8 @@ jobs:
           set -euo pipefail
           git clone -q --depth 1 --branch swift-6.0.3-RELEASE https://github.com/swiftlang/swift-corelibs-libdispatch.git ld
           cmake -S ld -B ld/build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF \
+            -DCMAKE_C_FLAGS="-Wno-cast-function-type-mismatch -Wno-error" -DCMAKE_CXX_FLAGS="-Wno-cast-function-type-mismatch -Wno-error"
           ninja -C ld/build && sudo ninja -C ld/build install && sudo ldconfig
 
       - name: ld64 con TAPI
