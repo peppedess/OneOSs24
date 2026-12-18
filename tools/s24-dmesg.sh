@@ -5,7 +5,7 @@ case "$1" in
 start)
   [ -f $P ] && kill $(cat $P) 2>/dev/null
   dmesg -c >/dev/null 2>&1 || true   # svuota il buffer: nel file solo la sessione nuova
-  ( dmesg -w | grep --line-buffered -iE 'sgpu|amdgpu|gpu|fence|timeout|hang|fault|reset|ring|vm_' > $O ) &
+  ( dmesg -w | grep --line-buffered -vE 'SHUB|Input Booster|servicemanager|audit:|cs35l43|abox|dapm' > $O ) &
   echo $! > $P; sleep 1
   kill -0 $(cat $P) 2>/dev/null && echo "avviato (file: $O)" || echo "non partito"
   ;;
