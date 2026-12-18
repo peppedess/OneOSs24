@@ -1,0 +1,98 @@
+# Mesa di iOS 16.5 (OneiOSRadeonMetal + OneiOSRadeonGL, gpuaddon) per l'S24: OneiOS a un tag con le patch di s24/mesa/.
+# Senza gli stub 20F66 del telefono: si linka contro gli stub dell'SDK iPhoneOS16.5 di theos (stesso iOS).
+# Pubblica kernel.kc.gpuaddon e .cdhashes come prerelease mesa-s24-<tag>-<run>; sul telefono: tools/s24-addon-phone.sh.
+name: Mesa S24
+
+on:
+  workflow_dispatch:
+    inputs:
+      oneios_tag:
+        description: "Tag di akshaynexus/OneiOS"
+        default: "v0.1.93"
+  push:
+    branches: [oneios]
+    paths:
+      - "s24/mesa/**"
+      - ".github/workflows/mesa-s24.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      TAG: ${{ inputs.oneios_tag || 'v0.1.93' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Pacchetti
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang-19 lld-19 llvm-19 llvm-19-dev libclang-19-dev ninja-build bison flex \
+            python3-mako python3-yaml python3-packaging cmake pkg-config libssl-dev libxml2-dev uuid-dev zlib1g-dev patchelf
+          pip install --break-system-packages -q meson
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+
+      - name: OneiOS e patch
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" https://github.com/akshaynexus/OneiOS oneios
+          cp fork/s24/mesa/*.patch oneios/userland/metal-amd/patches/mesa/
+          ls oneios/userland/metal-amd/patches/mesa/
+          cd oneios && scripts/setup/get-references.sh mesa-droidvm Jesvi-iOS
+
+      - name: SDK iPhoneOS16.5 (theos)
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
+          git -C sdks sparse-checkout set iPhoneOS16.5.sdk
+          ls sdks/iPhoneOS16.5.sdk
+
+      - name: libdispatch
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch swift-6.0.3-RELEASE https://github.com/swiftlang/swift-corelibs-libdispatch.git ld
+          cmake -S ld -B ld/build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF
+          ninja -C ld/build && sudo ninja -C ld/build install && sudo ldconfig
+
+      - name: ld64 con TAPI
+        working-directory: oneios
+        run: scripts/setup/ios-toolchain.sh --ld
+
+      - name: Mesa, AIR, GL e bundle
+        working-directory: oneios
+        run: |
+          set -euo pipefail
+          export IOS_SDK=$GITHUB_WORKSPACE/sdks/iPhoneOS16.5.sdk IOS_TBD=$GITHUB_WORKSPACE/sdks/iPhoneOS16.5.sdk
+          export IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5 JOBS=$(nproc)
+          userland/metal-amd/build.sh mesa
+          userland/metal-amd/air/build.sh plugin out/metal-amd/build-ios
+          ls -la out/metal-amd/OneiOSRadeonMetal.bundle out/metal-amd/gl/OneiOSRadeonGL.bundle
+          cat out/metal-amd/OneiOSRadeonMetal.check.txt | tail -5 || true
+
+      - name: gpuaddon
+        working-directory: oneios
+        run: |
+          set -euo pipefail
+          . scripts/lib/oneios-tool.sh && oneios_tool "$PWD"
+          mkdir -p ../out
+          "$ONEIOS_TOOL" ios addon ../out/kernel.kc.gpuaddon --metal out/metal-amd/OneiOSRadeonMetal.bundle \
+            --gl out/metal-amd/gl/OneiOSRadeonGL.bundle
+          cd ../out && cat kernel.kc.gpuaddon.cdhashes && sha256sum kernel.kc.gpuaddon kernel.kc.gpuaddon.cdhashes > SHA256SUMS && cat SHA256SUMS
+
+      - name: Prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          t="mesa-s24-${TAG#v}-${{ github.run_number }}"
+          gh release create "$t" out/kernel.kc.gpuaddon out/kernel.kc.gpuaddon.cdhashes out/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "Mesa S24 per OneiOS $TAG (#${{ github.run_number }})" \
+            --notes "gpuaddon (OneiOSRadeonMetal + OneiOSRadeonGL) di OneiOS $TAG con s24/mesa/*.patch. Sul telefono: tools/s24-addon-phone.sh $t"
