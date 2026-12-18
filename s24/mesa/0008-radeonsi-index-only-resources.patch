@@ -1,0 +1,173 @@
+OneiOS 0008: radeonsi takes textures, samplers and images named by their slot alone.
+
+The AIR front end (userland/metal-amd/air, air_intrinsics.c) makes every nir_tex_instr with
+texture_index / sampler_index and no texture_deref or texture_handle source, and its images as
+nir_intrinsic_image_* with the slot as src[0]: it makes no variables. si_nir_lower_resource()
+took only derefs and handles, so load_tex_descriptor() went to load_bindless_sampler_desc() with
+a NULL handle and the background compile of the main shader part crashed: SIGSEGV at 0x14 in
+nir_builder_alu_instr_finish_and_insert (load_sampler_desc's nir_ishl_imm(NULL, 6)), seen in
+chronod (plane_color, resolve_sample, primitive_gradient) and MapKit on the Galaxy S24 Exynos.
+
+Now such a slot is loaded the way the deref path loads a variable's: textures and samplers from
+samplers_and_images at SI_NUM_IMAGE_SLOTS / 2 + slot (load_sampler_desc), images from the same
+list at SI_NUM_IMAGE_SLOTS - 1 - slot (load_image_desc), clamped; the descriptor becomes the
+instruction's handle source / bindless image source, as for a deref.
+
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c
+index e6a36ed..b402693 100644
+--- a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_resource.c
+@@ -263,6 +263,26 @@ static nir_def *load_bindless_image_desc(nir_builder *b, nir_def *index,
+    return load_image_desc(b, list, index, desc_type, !is_load, true, s);
+ }
+ 
++/* OneiOS 0008: an image named by its slot alone (nir_intrinsic_image_*, the AIR front end's), as
++ * load_deref_image_desc() loads a variable's: the same list and the same slot order.
++ */
++static nir_def *load_index_image_desc(nir_builder *b, nir_def *index,
++                                      enum ac_descriptor_type desc_type, bool is_load,
++                                      struct lower_resource_state *s)
++{
++   index = clamp_index(b, index, SI_NUM_IMAGES);
++
++   /* FMASKs are separate from images. */
++   if (desc_type == AC_DESC_FMASK)
++      index = nir_iadd_imm(b, index, SI_NUM_IMAGES);
++
++   index = nir_isub_imm(b, SI_NUM_IMAGE_SLOTS - 1, index);
++
++   nir_def *list = si_nir_load_addr32_arg(s->shader->selector->screen, s->args,
++                                          b, s->args->samplers_and_images);
++   return load_image_desc(b, list, index, desc_type, !is_load, false, s);
++}
++
+ static bool lower_resource_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin,
+                                      struct lower_resource_state *s)
+ {
+@@ -352,6 +372,35 @@ static bool lower_resource_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin
+       }
+       break;
+    }
++   case nir_intrinsic_image_load:
++   case nir_intrinsic_image_sparse_load:
++   case nir_intrinsic_image_fragment_mask_load_amd:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_image_descriptor_amd: {
++      /* OneiOS 0008: an image named by its slot alone (the AIR front end makes no variables). */
++      enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intrin);
++      enum ac_descriptor_type desc_type;
++      if (intrin->intrinsic == nir_intrinsic_image_fragment_mask_load_amd)
++         desc_type = AC_DESC_FMASK;
++      else
++         desc_type = dim == GLSL_SAMPLER_DIM_BUF ? AC_DESC_BUFFER : AC_DESC_IMAGE;
++
++      bool is_load =
++         intrin->intrinsic == nir_intrinsic_image_load ||
++         intrin->intrinsic == nir_intrinsic_image_sparse_load ||
++         intrin->intrinsic == nir_intrinsic_image_fragment_mask_load_amd ||
++         intrin->intrinsic == nir_intrinsic_image_descriptor_amd;
++
++      nir_def *desc = load_index_image_desc(b, intrin->src[0].ssa, desc_type, is_load, s);
++
++      if (intrin->intrinsic == nir_intrinsic_image_descriptor_amd)
++         nir_def_replace(&intrin->def, desc);
++      else
++         nir_rewrite_image_intrinsic(intrin, desc, nir_image_intrinsic_type_bindless);
++      break;
++   }
+    case nir_intrinsic_bindless_image_load:
+    case nir_intrinsic_bindless_image_sparse_load:
+    case nir_intrinsic_bindless_image_fragment_mask_load_amd:
+@@ -500,6 +549,23 @@ static nir_def *fixup_sampler_desc(nir_builder *b,
+    return sampler;
+ }
+ 
++/* OneiOS 0008: the descriptor of a texture or sampler slot given as a constant (texture_index /
++ * sampler_index), as load_deref_image_desc() and load_deref_sampler_desc() load a variable's.
++ */
++static nir_def *load_static_tex_descriptor(nir_builder *b, unsigned slot,
++                                           enum ac_descriptor_type desc_type,
++                                           struct lower_resource_state *s,
++                                           unsigned backend_flags)
++{
++   if (backend_flags & AC_NIR_TEX_BACKEND_FLAG_IS_IMAGE)
++      return load_index_image_desc(b, nir_imm_int(b, slot), desc_type, true, s);
++
++   nir_def *list = si_nir_load_addr32_arg(s->shader->selector->screen, s->args,
++                                          b, s->args->samplers_and_images);
++   nir_def *index = nir_imm_int(b, MIN2(slot, SI_NUM_SAMPLERS - 1) + SI_NUM_IMAGE_SLOTS / 2);
++   return load_sampler_desc(b, list, index, desc_type, false);
++}
++
+ static bool lower_resource_tex(nir_builder *b, nir_tex_instr *tex,
+                                struct lower_resource_state *s)
+ {
+@@ -539,6 +605,14 @@ static bool lower_resource_tex(nir_builder *b, nir_tex_instr *tex,
+       }
+    }
+ 
++   /* OneiOS 0008: a texture and sampler named by their slots alone (texture_index and
++    * sampler_index, no deref and no handle: the AIR front end's), as load_deref_sampler_desc()
++    * names a variable's; without this the descriptor index was NULL and the compile crashed.
++    */
++   bool static_texture = !texture_deref && !texture_handle;
++   bool static_sampler = has_sampler && nir_tex_instr_need_sampler(tex) &&
++                         !sampler_deref && !sampler_handle;
++
+    enum ac_descriptor_type desc_type;
+    if (tex->op == nir_texop_fragment_mask_fetch_amd)
+       desc_type = AC_DESC_FMASK;
+@@ -546,24 +620,32 @@ static bool lower_resource_tex(nir_builder *b, nir_tex_instr *tex,
+       desc_type = tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ? AC_DESC_BUFFER : AC_DESC_IMAGE;
+ 
+    if (tex->op == nir_texop_descriptor_amd) {
+-      nir_def *image = load_tex_descriptor(b, texture_deref, texture_handle, desc_type, s, true,
+-                                           tex->backend_flags);
++      nir_def *image = static_texture ?
++         load_static_tex_descriptor(b, tex->texture_index, desc_type, s, tex->backend_flags) :
++         load_tex_descriptor(b, texture_deref, texture_handle, desc_type, s, true,
++                             tex->backend_flags);
+       nir_def_replace(&tex->def, image);
+       return true;
+    }
+ 
+    if (tex->op == nir_texop_sampler_descriptor_amd) {
+       assert(has_sampler);
+-      nir_def *sampler = load_tex_descriptor(b, sampler_deref, sampler_handle, AC_DESC_SAMPLER, s,
+-                                             true, tex->backend_flags);
++      nir_def *sampler = static_sampler ?
++         load_static_tex_descriptor(b, tex->sampler_index, AC_DESC_SAMPLER, s, 0) :
++         load_tex_descriptor(b, sampler_deref, sampler_handle, AC_DESC_SAMPLER, s,
++                             true, tex->backend_flags);
+       nir_def_replace(&tex->def, sampler);
+       return true;
+    }
+ 
+-   nir_def *image = load_tex_descriptor(b, texture_deref, texture_handle, desc_type, s,
+-                                        !tex->texture_non_uniform, tex->backend_flags);
++   nir_def *image = static_texture ?
++      load_static_tex_descriptor(b, tex->texture_index, desc_type, s, tex->backend_flags) :
++      load_tex_descriptor(b, texture_deref, texture_handle, desc_type, s,
++                          !tex->texture_non_uniform, tex->backend_flags);
+    nir_def *sampler = NULL;
+-   if (sampler_deref || sampler_handle) {
++   if (static_sampler) {
++      sampler = load_static_tex_descriptor(b, tex->sampler_index, AC_DESC_SAMPLER, s, 0);
++   } else if (sampler_deref || sampler_handle) {
+       sampler = load_tex_descriptor(b, sampler_deref, sampler_handle, AC_DESC_SAMPLER, s,
+                                     !tex->sampler_non_uniform, tex->backend_flags);
+    }
+@@ -571,6 +653,11 @@ static bool lower_resource_tex(nir_builder *b, nir_tex_instr *tex,
+    if (sampler && sampler->num_components > 1)
+       sampler = fixup_sampler_desc(b, tex, sampler, s);
+ 
++   if (static_texture)
++      nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, image);
++   if (static_sampler && sampler)
++      nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, sampler);
++
+    for (unsigned i = 0; i < tex->num_srcs; i++) {
+       switch (tex->src[i].src_type) {
+       case nir_tex_src_texture_deref:
