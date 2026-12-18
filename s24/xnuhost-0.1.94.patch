@@ -1,5 +1,5 @@
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
-index 1445939..94b32a8 100644
+index 1445939..b83d374 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
 +++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
 @@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
@@ -345,7 +345,7 @@ index 1445939..94b32a8 100644
 +                    .collect()
 +            });
 +            (self.log)(
-+                2,
++                1,
 +                &format!(
 +                    "gpu: va {} op {op} res {res} off 0x{offset:x} size 0x{size:x} va 0x{:x}..0x{:x} flags 0x{flags:x} \
 +                     -> {}{chunks}",
@@ -485,7 +485,7 @@ index 1445939..94b32a8 100644
          let st = &mut *guard;
          let Some(r) = st.res.remove(&res) else { return };
 +        if VA_LOG.fetch_add(1, Ordering::Relaxed) < VA_LOG_MAX {
-+            (self.log)(2, &format!("gpu: va unref res {res}"));
++            (self.log)(1, &format!("gpu: va unref res {res}"));
 +        }
          for c in st.ctx.values_mut() {
              if let Some(o) = c.objects.remove(&res) {
