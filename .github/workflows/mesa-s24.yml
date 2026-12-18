@@ -66,6 +66,17 @@ jobs:
         working-directory: oneios
         run: scripts/setup/ios-toolchain.sh --ld
 
+      - name: libdrm (con un mirror se freedesktop non risponde)
+        working-directory: oneios
+        run: |
+          mkdir -p out/metal-amd/dl
+          f=out/metal-amd/dl/libdrm-2.4.133.tar.xz
+          for u in https://dri.freedesktop.org/libdrm/libdrm-2.4.133.tar.xz \
+                   https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm_2.4.133.orig.tar.xz; do
+            curl -fsSL --retry 3 --connect-timeout 20 -o "$f" "$u" && break || rm -f "$f"
+          done
+          ls -la "$f"; sha256sum "$f"
+
       - name: Mesa, AIR, GL e bundle
         working-directory: oneios
         run: |
