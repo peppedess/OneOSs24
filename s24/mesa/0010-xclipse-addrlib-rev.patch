@@ -1,0 +1,23 @@
+OneiOS 0010: a Samsung Xclipse gets addrlib revision 0x01 always.
+
+0007 gives addrlib chipRevision 0x01 only when the kernel says 0 (the A56's Xclipse 540). The Galaxy S24's
+Xclipse 940 says external_rev 0x2600200, past every Phoenix/Rembrandt range in addrlib, so its surfaces could be
+laid out for another chip. (Its draw hangs were the guest's register reads, which xnuhost now answers itself;
+DCC and HiZ stay on.)
+
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index e8c996c..06bd135 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -811,8 +811,9 @@ struct ac_addrlib *ac_addrlib_create(const struct radeon_info *info,
+ 
+    if (addrCreateInput.chipFamily == FAMILY_XCLIPSE) {
+       addrCreateInput.chipFamily = info->gfx_level >= GFX11 ? FAMILY_PHX : FAMILY_RMB;
+-      if (addrCreateInput.chipRevision == 0)
+-         addrCreateInput.chipRevision = 0x01;
++      /* OneiOS 0010: the revision is the A56's 0 (made 0x01) or, on the Galaxy S24's Xclipse 940,
++       * 0x2600200, which is past every Phoenix/Rembrandt revision range in addrlib: 0x01 for any Xclipse. */
++      addrCreateInput.chipRevision = 0x01;
+    }
+ 
+    if (addrCreateInput.chipFamily == FAMILY_UNKNOWN)
