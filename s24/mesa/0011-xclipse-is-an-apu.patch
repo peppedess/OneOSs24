@@ -1,0 +1,27 @@
+OneiOS 0011: a Samsung Xclipse is an APU (no dedicated VRAM), whatever ids_flags says.
+
+The Galaxy S24's sgpu reports ids_flags 0x4, without AMDGPU_IDS_FLAGS_FUSION, so Mesa took its Xclipse 940
+for a dGPU: a 16 MB MALL that does not exist (num_tcc_blocks * 4 MB, since gl2c_cache_size and mall_size are 0),
+the dGPU's binner tiles per wave on GFX11, the GFX11 dGPU-only packed register packets (0009), VRAM placement
+first. Its topology is a Phoenix's (1 SE, 2 SA, 12 CU, 4 RB, 4 TCC, wave32) and it sits on the phone's LPDDR.
+
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 8e7fef9..de477f0 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -550,6 +550,12 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+    info->virtual_address_alignment = device_info->virtual_address_alignment;
+    /* Set which chips have dedicated VRAM. */
+    info->has_dedicated_vram = !(device_info->ids_flags & AMDGPU_IDS_FLAGS_FUSION);
++   /* OneiOS 0011: a Samsung Xclipse is an SoC GPU in the Exynos, on the phone's own LPDDR, with no VRAM of its
++    * own: an APU. The Galaxy S24's sgpu does not set AMDGPU_IDS_FLAGS_FUSION (ids_flags 0x4), so Mesa took it
++    * for a dGPU and chose the dGPU's paths: a 16 MB MALL that does not exist (num_tcc_blocks * 4), the dGPU's
++    * binner tiles per wave, the GFX11 dGPU packets (0009), VRAM-first placement. */
++   if (device_info->family == FAMILY_XCLIPSE)
++      info->has_dedicated_vram = false;
+    /* The kernel can split large buffers in VRAM but not in GTT, so large
+     * allocations can fail or cause buffer movement failures in the kernel.
+     */
+-- 
+2.43.0
+
