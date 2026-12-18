@@ -1,6 +1,7 @@
 # xnuhost per il Galaxy S24 Exynos (Xclipse 940): OneiOS ufficiale a un tag, più le patch di s24/.
 #   - il guest vede DRM 3.49 (il Mesa di iOS rifiuta il 3.42 del kernel Samsung);
-#   - ram-heap: la user fence del guest passa da un BO host di una pagina (amdgpu la accetta solo così).
+#   - ram-heap: la user fence del guest passa da un BO host di una pagina (amdgpu la accetta solo così);
+#   - il guest vede GFX 11.0 (sgpu dice 10.0, ma Xclipse 940 è RDNA3: Mesa lo prendeva per un Rembrandt GFX10_3).
 # Pubblica xnuhost e gpuctl (statici, strippati) come prerelease xnuhost-s24-<tag>-<run>.
 name: xnuhost S24
 
@@ -81,6 +82,7 @@ jobs:
           "$S" -o out/gpuctl "$B/gpuctl"
           strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
+          strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_GFX" || { echo "patch GFX assente"; exit 1; }
           strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
           file out/xnuhost out/gpuctl
           (cd out && sha256sum xnuhost gpuctl > SHA256SUMS && cat SHA256SUMS)
@@ -93,4 +95,4 @@ jobs:
           t="xnuhost-s24-${TAG#v}-${{ github.run_number }}"
           gh release create "$t" out/xnuhost out/gpuctl out/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --prerelease --target "$GITHUB_SHA" --title "xnuhost S24 per OneiOS $TAG (#${{ github.run_number }})" \
-            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch: DRM 3.49 per il guest, user fence in un BO host di una pagina (ram-heap)."
+            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch: DRM 3.49 e GFX 11.0 per il guest, user fence in un BO host di una pagina (ram-heap)."
