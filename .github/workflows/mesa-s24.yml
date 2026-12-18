@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -y -q clang-19 lld-19 llvm-19 llvm-19-dev libclang-19-dev ninja-build bison flex \
+          sudo apt-get install -y -q clang-18 clang-19 lld-19 llvm-19 llvm-19-dev libclang-19-dev ninja-build bison flex \
             python3-mako python3-yaml python3-packaging cmake pkg-config libssl-dev libxml2-dev uuid-dev zlib1g-dev patchelf
           pip install --break-system-packages -q meson
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone -q --depth 1 --branch swift-6.0.3-RELEASE https://github.com/swiftlang/swift-corelibs-libdispatch.git ld
-          cmake -S ld -B ld/build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+          cmake -S ld -B ld/build -G Ninja -DCMAKE_C_COMPILER=/usr/bin/clang-18 -DCMAKE_CXX_COMPILER=/usr/bin/clang++-18 \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF \
             -DCMAKE_C_FLAGS="-Wno-cast-function-type-mismatch -Wno-error" -DCMAKE_CXX_FLAGS="-Wno-cast-function-type-mismatch -Wno-error"
           ninja -C ld/build && sudo ninja -C ld/build install && sudo ldconfig
