@@ -1,5 +1,5 @@
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
-index 1445939..2f3da37 100644
+index 1445939..9a4a671 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
 +++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
 @@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
@@ -90,7 +90,48 @@ index 1445939..2f3da37 100644
  /// The pool's first bytes that are never handed out (drm2kgsl's base guard: the same guest-visible layout).
  use crate::gpu3d::{Pool, POOL_GUARD};
  /// The most a QUERY_INFO may return (upstream's MAX_SIZE).
-@@ -183,6 +264,8 @@ fn neg(r: Result<(), Errno>) -> i32 {
+@@ -173,6 +254,40 @@ fn prime_import(dev: &dyn Dev, fd: RawFd, dmabuf: RawFd) -> Result<u32, Errno> {
+     Ok(p.handle)
+ }
+ 
++/// AMDGPU_INFO_TIMESTAMP (amdgpu_drm.h)
++const INFO_TIMESTAMP: u32 = 0x05;
++/// AMDGPU_INFO_SENSOR (amdgpu_drm.h)
++const INFO_SENSOR: u32 = 0x1d;
++
++/// The guest's register reads (AMDGPU_INFO_READ_MMR_REG), by (offset, count, instance, flags): the first answer of each,
++/// read from the GPU once and then repeated.
++static MMR_CACHE: Mutex<Option<HashMap<[u32; 4], Vec<u8>>>> = Mutex::new(None);
++
++/// S24 (Exynos 2400, sgpu): the guest's queries that touch the GPU's registers from the CPU. If one lands while the
++/// kernel resets a hung GFX ring, with the GPU's power domain down, the read never completes on the bus (ITMON
++/// "G3D_P1 READ timeout"), the CPU takes an SError and Android panics (2026-12-18, `Kernel panic - not syncing:
++/// Asynchronous SError Interrupt`, xnuhost's thread on CPU7, target 0x2220A288). So these never reach the GPU from the
++/// guest: register reads after the first come from the cache, the timestamp is the CPU's clock in GPU ticks, and the
++/// sensors are refused. `None`: ask the GPU.
++fn guest_info_shield(q: &AmdgpuInfo, counter_khz: u32, value: &mut [u8]) -> Option<i32> {
++    match q.query {
++        AMDGPU_INFO_READ_MMR_REG => {
++            let cache = MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
++            let v = cache.as_ref()?.get(&q.arg)?;
++            let n = value.len().min(v.len());
++            value[..n].copy_from_slice(&v[..n]);
++            Some(0)
++        }
++        INFO_TIMESTAMP if value.len() >= 8 && counter_khz != 0 => {
++            let ticks = (xh_core::time::monotonic_ns() as u128 * counter_khz as u128 / 1_000_000) as u64;
++            value[..8].copy_from_slice(&ticks.to_le_bytes());
++            Some(0)
++        }
++        INFO_SENSOR => Some(-libc::EINVAL),
++        _ => None,
++    }
++}
++
+ fn neg(r: Result<(), Errno>) -> i32 {
+     r.err().map_or(0, |e| -e.0)
+ }
+@@ -183,6 +298,8 @@ fn neg(r: Result<(), Errno>) -> i32 {
  pub struct Probe {
      pub driver: String,
      pub version: [i32; 3],
@@ -99,7 +140,7 @@ index 1445939..2f3da37 100644
      pub dev: InfoDevice,
      /// (HW IP type, its ring count) of each IP with rings, in type order: the guest's virtio ring numbers (1 up)
      /// follow this order (amdgpu_virtio_device.c virtio_ring_mapping).
-@@ -191,6 +274,8 @@ pub struct Probe {
+@@ -191,6 +308,8 @@ pub struct Probe {
      pub capset: Vec<u8>,
      pub gb_addr_config: u32,
      pub gfx_ver: (u32, u32),
@@ -108,7 +149,7 @@ index 1445939..2f3da37 100644
      pub marketing: String,
  }
  
-@@ -205,6 +290,76 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
+@@ -205,6 +324,76 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
      }
  }
  
@@ -185,7 +226,7 @@ index 1445939..2f3da37 100644
  /// Reads the node's figures (as virglrenderer's amdgpu_renderer_probe and amdgpu_renderer_create read them through
  /// libdrm) and builds the DRM capset of K1.
  pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
-@@ -285,7 +440,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -285,7 +474,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
      }
      // The header and the rest of u.amdgpu.
      le::put_u32(&mut c, cap::VERSION_MAJOR, version[0] as u32);
@@ -195,7 +236,7 @@ index 1445939..2f3da37 100644
      le::put_u32(&mut c, cap::VERSION_PATCHLEVEL, version[2] as u32);
      le::put_u32(&mut c, cap::CONTEXT_TYPE, cap::CONTEXT_AMDGPU);
      le::put_u32(&mut c, cap::ADDRESS32_HI, address32_hi(&d));
-@@ -326,7 +482,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -326,7 +516,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
      if timelines == 0 {
          return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
      }
@@ -217,7 +258,7 @@ index 1445939..2f3da37 100644
  }
  
  /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
-@@ -406,6 +575,8 @@ struct Ring {
+@@ -406,6 +609,8 @@ struct Ring {
  }
  
  struct Context {
@@ -226,7 +267,7 @@ index 1445939..2f3da37 100644
      fd: OwnedFd,
      name: String,
      /// the response shmem: its resource, offset in the pool and size
-@@ -416,6 +587,8 @@ struct Context {
+@@ -416,6 +621,8 @@ struct Context {
      rings: Vec<Ring>,
      /// ram-heap: this context's imports of the RAM's dma-bufs, by chunk (each imported once, on first use)
      ram: HashMap<u32, u32>,
@@ -235,7 +276,7 @@ index 1445939..2f3da37 100644
  }
  
  #[derive(Default)]
-@@ -529,13 +702,27 @@ impl Amdgpu {
+@@ -529,13 +736,27 @@ impl Amdgpu {
              format!("guest pages in udmabufs of up to {} MiB and {} runs", chunk_bytes >> 20, chunk_runs)
          };
          let d = &probe.dev;
@@ -264,17 +305,28 @@ index 1445939..2f3da37 100644
                  probe.driver,
                  probe.version[0],
                  probe.version[1],
-@@ -708,6 +895,9 @@ impl Amdgpu {
+@@ -707,7 +928,19 @@ impl Amdgpu {
+             query: le::u32(req, i + 12),
              arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
          };
-         let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
+-        let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
++        let mut r = match guest_info_shield(&q, self.probe.dev.gpu_counter_freq, &mut value) {
++            Some(r) => r,
++            None => {
++                let r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
++                if r >= 0 && q.query == AMDGPU_INFO_READ_MMR_REG {
++                    MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(q.arg, value.clone());
++                }
++                r
++            }
++        };
 +        if r >= 0 && q.query == AMDGPU_INFO_HW_IP_INFO {
 +            tell_guest_gfx(&mut value, q.arg[0], self.probe.guest_gfx);
 +        }
          if r < 0 && q.query == AMDGPU_INFO_MEMORY {
              let mut vg = InfoVramGtt::default();
              if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
-@@ -885,8 +1075,10 @@ impl Amdgpu {
+@@ -885,8 +1118,10 @@ impl Amdgpu {
  
      fn cs_submit_now(&self, c: &mut Context, req: &[u8], len: usize) -> Result<(), Errno> {
          let (ctx_id, n, ring_idx) = (le::u32(req, CS_CTX_ID), le::u32(req, CS_NUM_CHUNKS), le::u32(req, CS_RING_IDX));
@@ -286,7 +338,7 @@ index 1445939..2f3da37 100644
              Err(Errno(libc::EINVAL))
          };
          if n > CS_MAX_NUM_CHUNKS {
-@@ -963,6 +1155,31 @@ impl Amdgpu {
+@@ -963,6 +1198,31 @@ impl Amdgpu {
                          return bad(format!("user fence: no resource {res} or offset {offset} outside it"));
                      };
                      let at = p.base + (offset - p.offset);
@@ -318,7 +370,7 @@ index 1445939..2f3da37 100644
                      if at > u32::MAX as u64 {
                          return bad(format!("user fence offset {at} over 32 bits"));
                      }
-@@ -1193,6 +1410,52 @@ impl Amdgpu {
+@@ -1193,6 +1453,52 @@ impl Amdgpu {
          Ok(Some(rsp))
      }
  
@@ -371,7 +423,7 @@ index 1445939..2f3da37 100644
      fn query_fence(&self, c: &Context, req: &[u8]) -> Result<Option<Rsp>, Errno> {
          let mut rsp = self.rsp(c, req, QF_RSP_SIZE)?;
          let id = le::u32(req, QF_CTX_ID);
-@@ -1220,6 +1483,7 @@ impl Amdgpu {
+@@ -1220,6 +1526,7 @@ impl Amdgpu {
          };
          let mut w = WaitCs { handle: fence, timeout: deadline, ip_type: ip, ip_instance: inst, ring, ctx_id: id };
          let r = call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_WAIT_CS, &mut w);
@@ -379,7 +431,7 @@ index 1445939..2f3da37 100644
          rsp.set_ret(neg(r));
          if r.is_ok() && w.handle == 0 {
              le::put_u32(&mut rsp.0, RSP, 1); // out.status 0: done
-@@ -1465,6 +1729,7 @@ impl Gpu3d for Amdgpu {
+@@ -1465,6 +1772,7 @@ impl Gpu3d for Amdgpu {
          st.ctx.insert(
              id,
              Context {
@@ -387,7 +439,7 @@ index 1445939..2f3da37 100644
                  fd,
                  name,
                  shmem: None,
-@@ -1473,6 +1738,7 @@ impl Gpu3d for Amdgpu {
+@@ -1473,6 +1781,7 @@ impl Gpu3d for Amdgpu {
                  amd: HashSet::new(),
                  rings: vec![Ring::default(); self.probe.timelines as usize],
                  ram: HashMap::new(),
