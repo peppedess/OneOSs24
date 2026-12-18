@@ -44,6 +44,17 @@ setup)
     echo "patch: $p"
   done
   env_ios
+  # cctools-port (ld64) vuole libdispatch: Ubuntu non la impacchetta, la si compila da swift-corelibs-libdispatch.
+  if [ ! -e /usr/include/dispatch/dispatch.h ] && [ ! -e /usr/local/include/dispatch/dispatch.h ]; then
+    rm -rf "$B/libdispatch"
+    git clone -q --depth 1 --branch swift-6.0.3-RELEASE https://github.com/swiftlang/swift-corelibs-libdispatch.git \
+      "$B/libdispatch" || die "clone libdispatch"
+    cmake -S "$B/libdispatch" -B "$B/libdispatch/build" -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_TESTING=OFF || die "cmake libdispatch"
+    ninja -C "$B/libdispatch/build" || die "build libdispatch"
+    sudo ninja -C "$B/libdispatch/build" install || die "install libdispatch"
+    sudo ldconfig
+  fi
   if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
     scripts/setup/ios-toolchain.sh --ld || die "ld64 (ios-toolchain.sh --ld)"
   fi
