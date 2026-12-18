@@ -558,7 +558,7 @@ index 520bc86..dde0456 100644
  ac_build_texture_descriptor(const struct radeon_info *info,
                              const struct ac_texture_state *state,
 diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
-index 6ff082c..e457cb3 100644
+index 6ff082c..62560de 100644
 --- a/src/amd/common/ac_gpu_info.c
 +++ b/src/amd/common/ac_gpu_info.c
 @@ -5,6 +5,7 @@
@@ -935,7 +935,7 @@ index 6ff082c..e457cb3 100644
     if (info->gfx_level >= GFX9) {
        if (!info->has_graphics && info->family >= CHIP_GFX940)
           info->gb_addr_config = 0;
-@@ -511,10 +822,36 @@ ac_fill_hw_ip_info(struct radeon_info *info, const struct drm_amdgpu_info_device
+@@ -511,6 +822,9 @@ ac_fill_hw_ip_info(struct radeon_info *info, const struct drm_amdgpu_info_device
              info->ip[AMD_IP_GFX].ver_minor = info->ip[AMD_IP_COMPUTE].ver_minor = 1;
           else if (device_info->family == FAMILY_NV ||
                    device_info->family == FAMILY_VGH ||
@@ -945,17 +945,18 @@ index 6ff082c..e457cb3 100644
                    device_info->family == FAMILY_RMB ||
                    device_info->family == FAMILY_RPL ||
                    device_info->family == FAMILY_MDN)
-             info->ip[AMD_IP_GFX].ver_minor = info->ip[AMD_IP_COMPUTE].ver_minor = 3;
-+
-+         /* OneiOS: every Samsung Xclipse is a GFX10_3 command processor with a GFX11 shader core
-+          * (radv-xclipse), whatever version the host tells the guest (xnuhost may say 11.0). */
-+         if (device_info->family == FAMILY_MGFX || device_info->family == FAMILY_VGH) {
-+            if (device_info->device_id == 0x73a0) {
-+               info->ip[AMD_IP_GFX].ver_major = info->ip[AMD_IP_COMPUTE].ver_major = 10;
-+               info->ip[AMD_IP_GFX].ver_minor = info->ip[AMD_IP_COMPUTE].ver_minor = 3;
-+            }
-+         }
-+      }
+@@ -518,6 +832,30 @@ ac_fill_hw_ip_info(struct radeon_info *info, const struct drm_amdgpu_info_device
+       }
+    }
+ 
++   /* OneiOS: every Samsung Xclipse is a GFX10_3 command processor with a GFX11 shader core
++    * (radv-xclipse), whatever version the host tells the guest: xnuhost may say 11.0, with an
++    * ip_discovery_version to match, for GFX and COMPUTE alike. */
++   if ((ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE) && device_info->device_id == 0x73a0 &&
++       (device_info->family == FAMILY_MGFX || device_info->family == FAMILY_VGH)) {
++      info->ip[ip_type].ver_major = 10;
++      info->ip[ip_type].ver_minor = 3;
++      info->ip[ip_type].ver_rev = 0;
 +   }
 +
 +   /* GFX IP version override (RADV_XCLIPSE_GFXIP / debug.radv_xclipse_gfxip, as MMm: 100 = 10.0,
@@ -969,10 +970,13 @@ index 6ff082c..e457cb3 100644
 +                   info->ip[AMD_IP_GFX].ver_major, info->ip[AMD_IP_GFX].ver_minor, mj, mn, src);
 +         info->ip[AMD_IP_GFX].ver_major = info->ip[AMD_IP_COMPUTE].ver_major = mj;
 +         info->ip[AMD_IP_GFX].ver_minor = info->ip[AMD_IP_COMPUTE].ver_minor = mn;
-       }
-    }
- 
-@@ -550,6 +887,14 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
++      }
++   }
++
+    /* According to the kernel, only SDMA and VPE require 256B alignment, but use it
+     * for all queues because the kernel reports wrong limits for some of the queues.
+     * This is only space allocation alignment, so it's OK to keep it like this even
+@@ -550,6 +888,14 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
     info->virtual_address_alignment = device_info->virtual_address_alignment;
     /* Set which chips have dedicated VRAM. */
     info->has_dedicated_vram = !(device_info->ids_flags & AMDGPU_IDS_FLAGS_FUSION);
@@ -987,7 +991,7 @@ index 6ff082c..e457cb3 100644
     /* The kernel can split large buffers in VRAM but not in GTT, so large
      * allocations can fail or cause buffer movement failures in the kernel.
      */
-@@ -558,6 +903,28 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+@@ -558,6 +904,28 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
     else
        info->max_heap_size_kb = info->gart_size_kb;
  
@@ -1016,7 +1020,7 @@ index 6ff082c..e457cb3 100644
     info->vram_type = device_info->vram_type;
     info->memory_bus_width = device_info->vram_bit_width;
  
-@@ -583,10 +950,24 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+@@ -583,10 +951,24 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
        info->num_tcc_blocks = info->max_tcc_blocks;
     }
  
@@ -1043,7 +1047,7 @@ index 6ff082c..e457cb3 100644
        info->tcp_cache_size = device_info->tcp_cache_size * 1024;
        info->l1_cache_size = device_info->gl1c_cache_size * 1024;
        info->l2_cache_size = device_info->gl2c_cache_size * 1024;
-@@ -639,6 +1020,10 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+@@ -639,6 +1021,10 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
        }
     }
  
@@ -1054,7 +1058,7 @@ index 6ff082c..e457cb3 100644
     info->pte_fragment_size = device_info->pte_fragment_size;
     info->gart_page_size = device_info->gart_page_size;
  }
-@@ -649,6 +1034,8 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+@@ -649,6 +1035,8 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
     /* Set chip identification. */
     info->pci_id = device_info->device_id;
     info->pci_rev_id = device_info->pci_rev;
@@ -1063,7 +1067,7 @@ index 6ff082c..e457cb3 100644
     info->vce_harvest_config = device_info->vce_harvest_config;
  
     info->family = CHIP_UNKNOWN;
-@@ -716,6 +1103,16 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+@@ -716,6 +1104,16 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
        case FAMILY_VGH:
           identify_chip(VANGOGH);
           break;
@@ -1080,7 +1084,7 @@ index 6ff082c..e457cb3 100644
        case FAMILY_RMB:
           identify_chip(REMBRANDT);
           break;
-@@ -736,13 +1133,6 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+@@ -736,13 +1134,6 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
           identify_chip2(HAWK_POINT1, PHOENIX);
           identify_chip2(HAWK_POINT2, PHOENIX2);
           break;
@@ -1094,7 +1098,7 @@ index 6ff082c..e457cb3 100644
        case FAMILY_STX:
           identify_chip(STRIX1);
           identify_chip(STRIX_HALO);
-@@ -778,17 +1168,12 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+@@ -778,17 +1169,12 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
        info->gfx_level = GFX11_7;
     else if (info->ip[AMD_IP_GFX].ver_major == 11 && info->ip[AMD_IP_GFX].ver_minor == 5)
        info->gfx_level = GFX11_5;
@@ -1114,7 +1118,7 @@ index 6ff082c..e457cb3 100644
     else if (info->ip[AMD_IP_GFX].ver_major == 9 || info->ip[AMD_IP_COMPUTE].ver_major == 9)
        info->gfx_level = GFX9;
     else if (info->ip[AMD_IP_GFX].ver_major == 8)
-@@ -803,6 +1188,89 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+@@ -803,6 +1189,89 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
        return false;
     }
  
@@ -1204,7 +1208,7 @@ index 6ff082c..e457cb3 100644
  
  #define VCN_IP_VERSION(mj, mn, rv) (((mj) << 16) | ((mn) << 8) | (rv))
  
-@@ -929,7 +1397,15 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+@@ -929,7 +1398,15 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
        info->rt_ip_version = RT_1_1;
  
     info->family_id = device_info->family;
@@ -1220,7 +1224,7 @@ index 6ff082c..e457cb3 100644
     info->chip_rev = device_info->chip_rev;
  
     return true;
-@@ -1101,6 +1577,11 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
+@@ -1101,6 +1578,11 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
     info->has_gpuvm_fault_query = info->drm_minor >= 55;
     info->has_tmz_support = device_info->ids_flags & AMDGPU_IDS_FLAGS_TMZ;
  
@@ -1232,7 +1236,7 @@ index 6ff082c..e457cb3 100644
     /* On GFX8, the TBA/TMA registers can be configured from the userspace.
      * On GFX9+, they are privileged registers and they need to be configured
      * from the kernel but it's not suppported yet.
-@@ -1113,6 +1594,20 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
+@@ -1113,6 +1595,20 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
      */
     info->has_clear_state = info->gfx_level >= GFX7 && info->gfx_level < GFX11;
  
@@ -1253,7 +1257,7 @@ index 6ff082c..e457cb3 100644
     info->has_distributed_tess =
        info->gfx_level >= GFX10 || (info->gfx_level >= GFX8 && info->max_se >= 2);
  
-@@ -1189,6 +1684,11 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
+@@ -1189,6 +1685,11 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
                                       info->gfx_level < GFX11 &&
                                       !(info->userq_ip_mask & (1 << AMD_IP_GFX));
  
@@ -1265,7 +1269,7 @@ index 6ff082c..e457cb3 100644
     if (info->gfx_level >= GFX12) {
        info->has_set_context_pairs = true;
        info->has_set_sh_pairs = true;
-@@ -1369,6 +1869,7 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
+@@ -1369,6 +1870,7 @@ void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_devi
           pc_lines = 512;
           break;
        case CHIP_VANGOGH:
@@ -1273,7 +1277,7 @@ index 6ff082c..e457cb3 100644
        case CHIP_REMBRANDT:
        case CHIP_RAPHAEL_MENDOCINO:
           pc_lines = 256;
-@@ -1941,6 +2442,13 @@ static void ac_print_gpu_modifiers(FILE *f, const struct radeon_info *const info
+@@ -1941,6 +2443,13 @@ static void ac_print_gpu_modifiers(FILE *f, const struct radeon_info *const info
     }
  }
  
