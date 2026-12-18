@@ -5,7 +5,7 @@ xnuhost.conf's boot-args-add=oneios-amd-debug=nodpbb,nohyperz tries radeonsi's o
 building Mesa again: the Galaxy S24's draws hang (GRBM_STATUS aa61302c) and the switches bisect which part does it.
 
 diff --git a/src/gallium/drivers/radeonsi/si_pipe.c b/src/gallium/drivers/radeonsi/si_pipe.c
-index bd600dd..b5c002c 100644
+index 093ed31..bf8377b 100644
 --- a/src/gallium/drivers/radeonsi/si_pipe.c
 +++ b/src/gallium/drivers/radeonsi/si_pipe.c
 @@ -6,6 +6,9 @@
@@ -18,7 +18,7 @@ index bd600dd..b5c002c 100644
  #include "gfx/si_gfx.h"
  #include "mm/si_mm.h"
  #include "tests/si_tests.h"
-@@ -212,6 +215,29 @@ static struct pipe_screen *radeonsi_screen_create_impl(struct radeon_winsys *ws,
+@@ -216,6 +219,29 @@ static struct pipe_screen *radeonsi_screen_create_impl(struct radeon_winsys *ws,
  
     sscreen->debug_flags = debug_get_flags_option("R600_DEBUG", radeonsi_debug_options, 0);
     sscreen->debug_flags |= debug_get_flags_option("AMD_DEBUG", radeonsi_debug_options, 0);
@@ -46,8 +46,5 @@ index bd600dd..b5c002c 100644
 +   }
 +#endif
  
-    if ((sscreen->debug_flags & DBG(TMZ)) &&
-        !sscreen->info.has_tmz_support) {
--- 
-2.43.0
-
+    /* Samsung Xclipse 920: GFX10_3 registers, GFX11 shader core and texture unit. Where the two
+     * disagree, run it the way RADV does on this chip:
