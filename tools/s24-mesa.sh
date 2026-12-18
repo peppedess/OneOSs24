@@ -57,6 +57,20 @@ setup)
     sudo ldconfig
     ldconfig -p | grep -E 'libdispatch|libBlocksRuntime' || die "libdispatch non trovata da ldconfig"
   fi
+  # Un ld64 con TAPI già fatto nella checkout di prima (~/oneios-build/OneiOS): lo si riusa.
+  OLDTC=$B/OneiOS/out/ios-toolchain
+  if [ ! -x out/ios-toolchain/cctools/bin/ld ] && [ -x "$OLDTC/cctools/bin/ld" ] &&
+     "$OLDTC/cctools/bin/ld" -v 2>&1 | grep -q 'TAPI support'; then
+    rm -rf out/ios-toolchain; mkdir -p out; cp -a "$OLDTC" out/ios-toolchain && echo "ld64: copiato da $OLDTC"
+  fi
+  # Una libdispatch fuori dai percorsi del linker (la toolchain di prima): resa visibile in /usr/local/lib.
+  for l in libdispatch.so libBlocksRuntime.so; do
+    f=$(ldconfig -p | grep -o "/[^ ]*/$l\$" | head -1)
+    if [ -n "$f" ] && [ ! -e /usr/local/lib/$l ] && [ ! -e /usr/lib/x86_64-linux-gnu/$l ]; then
+      sudo ln -sf "$f" /usr/local/lib/$l && echo "collegata $f"
+    fi
+  done
+  sudo ldconfig
   if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
     scripts/setup/ios-toolchain.sh --ld || die "ld64 (ios-toolchain.sh --ld)"
   fi
