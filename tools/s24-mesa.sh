@@ -14,6 +14,13 @@ exec > >(tee "$B/s24-mesa-$step.log") 2>&1
 ok() { echo "=== OK: $* ==="; exit 0; }
 die() { echo "=== FERMATO: $* (log: $B/s24-mesa-$step.log) ==="; exit 1; }
 llvm_path() { [ -d /usr/lib/llvm-19/bin ] && export PATH=/usr/lib/llvm-19/bin:$PATH; export PATH=$HOME/.cargo/bin:$PATH; }
+patches() {
+  for p in $(curl -fsSL "https://api.github.com/repos/peppedess/OneOSs24/contents/s24/mesa?ref=oneios" | grep -o '"name": *"[^"]*\.patch"' | cut -d'"' -f4); do
+    curl -fsSL "https://api.github.com/repos/peppedess/OneOSs24/contents/s24/mesa/$p?ref=oneios" -H 'Accept: application/vnd.github.raw' \
+      -o "$O/userland/metal-amd/patches/mesa/$p" || die "patch $p"
+    echo "patch: $p"
+  done
+}
 env_ios() {
   llvm_path
   export IOS_SDK=$SDK IOS_TBD=$O/out/ios16-tbd IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5 JOBS=$(nproc)
@@ -39,10 +46,7 @@ setup)
   echo "SDK: $SDK ($(ls "$SDK" | tr '\n' ' '))"
   cd "$O" || die "cd"
   scripts/setup/get-references.sh mesa-droidvm Jesvi-iOS || die "Mesa (get-references mesa-droidvm Jesvi-iOS)"
-  for p in $(curl -fsSL "https://api.github.com/repos/peppedess/OneOSs24/contents/s24/mesa?ref=oneios" | grep -o '"name": *"[^"]*\.patch"' | cut -d'"' -f4); do
-    curl -fsSL "$FORK/s24/mesa/$p" -o "userland/metal-amd/patches/mesa/$p" || die "patch $p"
-    echo "patch: $p"
-  done
+  patches
   env_ios
   # cctools-port (ld64) vuole libdispatch: Ubuntu non la impacchetta, la si compila da swift-corelibs-libdispatch.
   echo "libdispatch: header $(ls /usr/include/dispatch/dispatch.h /usr/local/include/dispatch/dispatch.h 2>/dev/null | tr '\n' ' ')lib $(ldconfig -p | grep -o '/[^ ]*libdispatch.so[^ ]*' | tr '\n' ' ')"
@@ -94,6 +98,7 @@ stubs)
   ;;
 build)
   cd "$O" || die "cd"; env_ios
+  patches
   ls userland/metal-amd/patches/mesa/
   userland/metal-amd/build.sh mesa || die "Mesa (metal-amd/build.sh mesa)"
   userland/metal-amd/air/build.sh plugin out/metal-amd/build-ios || die "plugin (air/build.sh plugin)"
@@ -112,5 +117,16 @@ addon)
   ls -la "$B/s24-addon"; cat "$B/s24-addon/kernel.kc.gpuaddon.cdhashes"
   ok "addon: $B/s24-addon/kernel.kc.gpuaddon"
   ;;
-*) echo "uso: bash s24-mesa.sh setup | stubs IMG | build | addon OLD"; exit 2 ;;
+update)
+  # Patch nuove dal fork, Mesa, addon dall'addon originale OLD, e sul telefono (adb con root): tutto in fila.
+  OLD=${1:?manca il kernel.kc.gpuaddon originale del telefono}
+  bash "$0" build || die "build"
+  bash "$0" addon "$OLD" || die "addon"
+  for t in s24-addon-place s24-addon-manifest; do
+    curl -fsSL "https://api.github.com/repos/peppedess/OneOSs24/contents/tools/$t.sh?ref=oneios" -H 'Accept: application/vnd.github.raw' -o "$B/$t.sh" || die "$t.sh"
+  done
+  bash "$B/s24-addon-place.sh"; bash "$B/s24-addon-manifest.sh" || die "addon sul telefono"
+  ok "update"
+  ;;
+*) echo "uso: bash s24-mesa.sh setup | stubs IMG | build | addon OLD | update OLD"; exit 2 ;;
 esac
