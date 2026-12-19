@@ -40,7 +40,9 @@ echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
 tail -c 15000000 $L > $F
 I=/sdcard/Download/s24-ios-$T.txt
-if [ -r $S/ioslog.log ]; then tail -c 12000000 $S/ioslog.log > $I; else I=; fi
+# il log di iOS ruota (ioslog.log.1 il pezzo prima, ioslog.prev.log la sessione prima): i pezzi in ordine, poi gli ultimi 12 MB
+{ for f in $S/ioslog.log.1 $S/ioslog.log; do [ -r $f ] && cat $f; done; } | tail -c 12000000 > $I
+[ -s $I ] || { echo "(log di iOS vuoto: file in $S)"; ls -la $S/ | grep -i log; } >> $O
 for f in $O $F $I; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
 # s24-dopo.sh: una copia anche nella cartella di Termux ($1), dell'utente di Termux, da caricare su GitHub
 if [ -n "$1" ]; then mkdir -p "$1"; for f in $O $F $I; do cp $f "$1/"; done; chown -R $(stat -c %u:%g "$(dirname "$1")") "$1"; fi
