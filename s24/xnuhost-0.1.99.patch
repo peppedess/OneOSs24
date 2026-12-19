@@ -276,6 +276,22 @@ index d79f77d8..595fc4fc 100644
 +        assert_eq!(next_idle_poll(300, max, false, 10 * max), 300); // the floor, max / 16
 +    }
  }
+diff --git a/runtime/xnuhost/src/display.rs b/runtime/xnuhost/src/display.rs
+index bc2e1fab..467db240 100644
+--- a/runtime/xnuhost/src/display.rs
++++ b/runtime/xnuhost/src/display.rs
+@@ -6280,7 +6280,10 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
+         _heap: heap,
+         listen,
+         socket_path,
+-        direct_enabled: c.display_direct,
++        // ram-heap: the RAM is several dma-bufs and xnuhost copies every frame (session/board.rs), so a helper must not
++        // be told it may copy them itself. A helper that reported PANEL_DIRECT before board.rs turned direct frames off
++        // waited for frames that never came: a black screen (the fork's S24 Exynos, 2026-12-19 17:03).
++        direct_enabled: c.display_direct && !c.ram_heap,
+         serial_post: c.display_post_serial,
+         present_ahb: c.display_present_ahb,
+         ack_send: c.display_ack_send,
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
 index 1445939f..b83d374a 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
