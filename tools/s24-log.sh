@@ -1,0 +1,37 @@
+#!/system/bin/sh
+# Log della sessione iOS sull'S24 (da lanciare come root, con iOS spento):
+#   /sdcard/Download/s24-log-HHMM.txt   riassunto: GPU, crash, riavvii di SpringBoard/backboardd, prestazioni
+#   /sdcard/Download/s24-full-HHMM.txt  il log di xnuhost (gli ultimi 15 MB)
+S=/data/local/tmp/oneios/session; L=$S/xnuhost.log
+T=$(date +%H%M)
+O=/sdcard/Download/s24-log-$T.txt
+F=/sdcard/Download/s24-full-$T.txt
+[ -r "$L" ] || { echo "manca $L (serve root: su -c)"; exit 1; }
+{
+echo "== versione xnuhost"; sha256sum /data/local/tmp/oneios/runtime/bin/xnuhost
+echo "== config"; cat /data/local/tmp/oneios/config/xnuhost.conf
+echo "== durata log"; head -n 1 $L | cut -c1-120; tail -n 1 $L | cut -c1-120
+echo "== GPU vista dal guest"
+grep -E "the guest is told|gfx [0-9]+[.][0-9]+" $L | head -n 3 | cut -c1-400
+grep -E "GATE (preflight|open)" $L | head -n 6 | cut -c1-200
+echo "== conteggi"
+echo "invii falliti: $(grep -c 'submission failed' $L)"
+echo "crash totali: $(grep -c 'crashed:' $L)"
+echo "fence timeout: $(grep -oE 'fence timeouts [+][1-9][0-9]*' $L | wc -l)"
+echo "framebuffer aperto (avvii di backboardd): $(grep -c 'framebuffer opened by backboardd' $L)"
+echo "== chi va in crash"; grep -oE "crashed: [^.]+" $L | sort | uniq -c | sort -rn | head -n 15
+echo "== cronologia processi (crash, uscite, riavvii UI)"
+grep -E "crashed:|sheng-exit: |Process\[|framebuffer opened|GATE open|guest ready|jetsam|watchdog|SIGSEGV|SIGBUS|SIGKILL" $L | grep -v "native-sandbox-grant" | cut -c1-260 | tail -n 120
+echo "== errori GPU"; grep -iE "amdgpu.*(fail|refused|error|EINVAL)|GPU hang|ring.*timeout|guilty|copy failed" $L | cut -c1-200 | sort | uniq -c | sort -rn | head -n 20
+echo "== idle polling"; grep -E "idle vCPU polls|idle polling" $L | cut -c1-300
+echo "== risvegli e RPC (oneios-perf)"; grep -E "oneios-perf: +(wake|rpc)" $L | tail -n 24 | cut -c1-400
+echo "== fault e lock TLB (oneios-perf)"; grep -E "oneios-perf: 30 s:" $L | tail -n 6 | cut -c1-700
+echo "== frame"; grep "frame: 10 s" $L | tail -n 12 | cut -c1-200
+echo "== CPU iOS"; grep "oneios-cpu: " $L | tail -n 12 | cut -c1-300
+echo "== host GPU"; grep -E "gpu: [0-9]+ s host" $L | tail -n 8 | cut -c1-300
+echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
+} > $O 2>&1
+tail -c 15000000 $L > $F
+for f in $O $F; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
+echo; grep -A3 "== conteggi" $O; grep -A4 "== idle polling" $O | cut -c1-160
+echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F
