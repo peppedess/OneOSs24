@@ -37,6 +37,14 @@ jobs:
             python3-mako python3-yaml python3-packaging cmake pkg-config libssl-dev libxml2-dev uuid-dev zlib1g-dev patchelf
           pip install --break-system-packages -q meson
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          # Da OneiOS 0.1.96 la toolchain iOS chiede un clang che conosca -fno-objc-msgsend-selector-stubs (LLVM 20 e
+          # successivi). clang 19 non genera mai gli stub dei selettori, quindi togliere l'opzione non cambia il codice.
+          w=$RUNNER_TEMP/iosclang; mkdir -p "$w"
+          printf '%s\n' '#!/bin/sh' 'for a do shift; [ "$a" = -fno-objc-msgsend-selector-stubs ] || set -- "$@" "$a"; done' \
+            'exec /usr/lib/llvm-19/bin/clang "$@"' > "$w/clang"
+          sed 's|llvm-19/bin/clang |llvm-19/bin/clang++ |' "$w/clang" > "$w/clang++"
+          chmod +x "$w/clang" "$w/clang++"; echo "IOS_CLANG=$w/clang" >> "$GITHUB_ENV"
+          "$w/clang" -target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null
 
       - name: OneiOS e patch
         run: |
