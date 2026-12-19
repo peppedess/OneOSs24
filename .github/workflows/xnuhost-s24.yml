@@ -10,7 +10,7 @@ on:
     inputs:
       oneios_tag:
         description: "Tag di akshaynexus/OneiOS"
-        default: "v0.1.94"
+        default: "v0.1.97"
   push:
     branches: [oneios]
     paths:
@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      TAG: ${{ inputs.oneios_tag || 'v0.1.94' }}
+      TAG: ${{ inputs.oneios_tag || 'v0.1.97' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,6 +83,7 @@ jobs:
           strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_GFX" || { echo "patch GFX assente"; exit 1; }
+          if [ "$TAG" = v0.1.97 ]; then strings out/xnuhost | grep -q "idle polling" || { echo "patch idle-poll assente"; exit 1; }; fi
           strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
           file out/xnuhost out/gpuctl
           (cd out && sha256sum xnuhost gpuctl > SHA256SUMS && cat SHA256SUMS)
