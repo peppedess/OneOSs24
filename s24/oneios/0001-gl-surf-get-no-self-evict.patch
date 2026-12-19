@@ -1,0 +1,21 @@
+diff --git a/userland/metal-amd/gl/surface.c b/userland/metal-amd/gl/surface.c
+index ed171d32..08f056c1 100644
+--- a/userland/metal-amd/gl/surface.c
++++ b/userland/metal-amd/gl/surface.c
+@@ -321,10 +321,15 @@ surf_get(IOSurfaceRef s, enum pipe_format pf, uint32_t w, uint32_t h)
+ 	e->h = h;
+ 	e->texel = util_format_get_blocksize(pf);
+ 	e->format = pf;
++	/* make room first, and only then add the new copy: surf_evict() lets go of an unreferenced copy not bound for
++	 * SURF_KEEP_ROUNDS write-back rounds, and a new one has used = 0, so once rounds passed 600 (some minutes of
++	 * frames) it freed the copy it was just given, and the caller went on with freed memory (backboardd: "copy
++	 * failed", then SIGSEGV). */
++	e->used = rounds;
++	surf_evict();
+ 	e->next = surfs;
+ 	surfs = e;
+ 	nsurfs++;
+-	surf_evict();
+ 	return e;
+ }
+ 

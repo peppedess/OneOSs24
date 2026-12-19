@@ -8,7 +8,7 @@ on:
     inputs:
       oneios_tag:
         description: "Tag di akshaynexus/OneiOS"
-        default: "v0.1.93"
+        default: "v0.1.97"
   push:
     branches: [oneios]
     paths:
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
-      TAG: ${{ inputs.oneios_tag || 'v0.1.93' }}
+      TAG: ${{ inputs.oneios_tag || 'v0.1.97' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,6 +51,7 @@ jobs:
           set -euo pipefail
           git clone --depth 1 --branch "$TAG" https://github.com/akshaynexus/OneiOS oneios
           cp fork/s24/mesa/*.patch oneios/userland/metal-amd/patches/mesa/
+          for p in fork/s24/oneios/*.patch; do git -C oneios apply --verbose "$GITHUB_WORKSPACE/$p"; done
           ls oneios/userland/metal-amd/patches/mesa/
           cd oneios && scripts/setup/get-references.sh mesa-droidvm Jesvi-iOS
 
