@@ -42,5 +42,7 @@ tail -c 15000000 $L > $F
 I=/sdcard/Download/s24-ios-$T.txt
 if [ -r $S/ioslog.log ]; then tail -c 12000000 $S/ioslog.log > $I; else I=; fi
 for f in $O $F $I; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
+# s24-dopo.sh: una copia anche nella cartella di Termux ($1), dell'utente di Termux, da caricare su GitHub
+if [ -n "$1" ]; then mkdir -p "$1"; for f in $O $F $I; do cp $f "$1/"; done; chown -R $(stat -c %u:%g "$(dirname "$1")") "$1"; fi
 echo; grep -A3 "== conteggi" $O; grep -A3 "== processi che ripartono" $O | cut -c1-160
 echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F $I

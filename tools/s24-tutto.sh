@@ -1,0 +1,46 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Tutto quello che serve dopo un aggiornamento del runtime (o quando Claude cambia qualcosa), con iOS spento.
+# Da Termux, non da root (chiede su da solo):
+#   curl -fsSL https://raw.githubusercontent.com/peppedess/OneOSs24/oneios/tools/s24-tutto.sh | sh
+# 1. legge la versione del runtime installato dall'app;
+# 2. installa l'ultima build xnuhost-s24-<versione>-N del fork (GPU, idle-poll, profilo S24 Exynos dentro xnuhost);
+# 3. rimette il gpuaddon dell'ultima release mesa-s24-* (la Mesa per l'Xclipse);
+# 4. riscrive xnuhost.conf: toglie le righe che ora dà xnuhost e aggiunge quelle di s24/xnuhost-extra.conf del fork
+#    (le prove del momento, decise da Claude).
+set -e
+FORK=peppedess/OneOSs24
+RAW=https://raw.githubusercontent.com/$FORK/oneios
+API=https://api.github.com/repos/$FORK
+S=/data/local/tmp/oneios; C=$S/config/xnuhost.conf
+W=$HOME/s24-tutto; rm -rf "$W"; mkdir -p "$W"; cd "$W"
+fail() { echo "=== FERMATO: $* ==="; exit 1; }
+
+V=$(su -c "cat $S/runtime/runtime.json" | grep -m1 '"version"' | sed 's/.*"version": *"\([^"]*\)".*/\1/')
+[ -n "$V" ] || fail "non trovo la versione del runtime (l'app l'ha scaricato?)"
+echo "runtime installato: $V"
+
+# i tag per prefisso (matching-refs: tutti, anche quando le release delle APK sono centinaia)
+tags() { curl -fsSL "$API/git/matching-refs/tags/$1" | grep -o "\"ref\": *\"refs/tags/[^\"]*\"" | sed 's|.*refs/tags/\([^"]*\)"$|\1|'; }
+X=$(tags "xnuhost-s24-$V-" | sort -t- -k4 -n | tail -n 1)
+[ -n "$X" ] || fail "per il runtime $V non c'è ancora una build xnuhost-s24: scrivi a Claude \"runtime $V\""
+M=$(tags "mesa-s24-$V-" | sort -t- -k4 -n | tail -n 1)
+[ -n "$M" ] || M=$(tags "mesa-s24-" | sort -t- -k3,3V -k4,4n | tail -n 1)
+echo "xnuhost: $X"; echo "mesa:    $M"
+
+# 2. xnuhost e gpuctl
+R=https://github.com/$FORK/releases/download/$X
+for f in xnuhost gpuctl SHA256SUMS; do curl -fsSL -o $f "$R/$f" || fail "download $f"; done
+sha256sum -c SHA256SUMS || fail "checksum di $X"
+su -c "cp $W/xnuhost /data/local/tmp/xnuhost-new && cp $W/gpuctl /data/local/tmp/gpuctl-new && \
+chmod 755 /data/local/tmp/xnuhost-new /data/local/tmp/gpuctl-new && sh /data/local/tmp/oneios-patch.sh" || fail "installazione di xnuhost"
+
+# 3. gpuaddon
+curl -fsSL -o s24-addon-phone.sh "$RAW/tools/s24-addon-phone.sh" || fail "download s24-addon-phone.sh"
+sh s24-addon-phone.sh "$M" || fail "installazione del gpuaddon $M"
+
+# 4. configurazione
+curl -fsSL -o extra.conf "$RAW/s24/xnuhost-extra.conf" || : > extra.conf
+su -c "sed -i -E '/^(gpu|ram-heap|boot-args-add|idle-poll-us|cpu-ui-hold-ms|cpu-fast-first|width|height|scale|hz)=/d' $C && \
+grep -v '^#' $W/extra.conf | grep -v '^\$' >> $C; true" || fail "configurazione"
+echo "--- $C"; su -c "cat $C"
+echo "=== PRONTO: $X, $M (runtime $V) ==="

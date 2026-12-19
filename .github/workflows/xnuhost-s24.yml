@@ -83,6 +83,7 @@ jobs:
           strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_GFX" || { echo "patch GFX assente"; exit 1; }
+          case "$TAG" in v0.1.99) strings out/xnuhost | grep -q "galaxy-s24-exynos" || { echo "riga host S24 Exynos assente"; exit 1; };; esac
           case "$TAG" in v0.1.9[0-6]) ;; *)  strings out/xnuhost | grep -q "idle polling" || { echo "patch idle-poll assente"; exit 1; };; esac
           strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
           file out/xnuhost out/gpuctl

@@ -1,3 +1,91 @@
+diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
+index 1e793c31..d5084952 100644
+--- a/runtime/bridges/hw/host_device.rs
++++ b/runtime/bridges/hw/host_device.rs
+@@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
+ //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
+ // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
+ // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
+-static TABLE: [HostDevice; 21] = [
++static TABLE: [HostDevice; 22] = [
+     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
+     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
+     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
+@@ -841,6 +841,41 @@ static TABLE: [HostDevice; 21] = [
+         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+         takeover: false,
+     },
++    // Galaxy S24 / S24+ Exynos (SM-S921, SM-S926; the B models only: a Snapdragon S24 is an
++    // SM-S921U/W/N/0 (e1q); Exynos 2400 / s5e9945, platform erd9945 [F] the fork
++    // peppedess/OneOSs24's SM-S921B, 2026-12-19). Xclipse 940 on amdgpu (sgpu 3.42.0, device 0x73a0, family 147): gpu=auto
++    // with the fork's radeonsi-xclipse Mesa in the gpuaddon (GPU composition verified: GATE preflight PASS). The guest
++    // frame 720x1560 @2x at 60 Hz and ram-heap=1 as the A56/A55 [F] (the self-test runs on the ram-heap dma-bufs). The
++    // rest is the S24 Ultra's CPU profile measured on this phone (frame interval p50 100 -> 17 ms): cpu-ui-hold-ms=250,
++    // ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos), hosted 0046/0115/malloc reclaim, the idle jobs off, and
++    // idle-poll-us=200 (the fork's patch: IPI sent -> interrupt taken 0.8-1.7 ms -> 0.07-0.14 ms on this phone).
++    // droidvm-gpu-clients=@apps: the apps' Metal stays off the Radeon plug-in (its .clients list has no @apps form).
++    // takeover: false, as the other Exynos rows (the session the OneOS app chose still runs).
++    HostDevice {
++        name: "galaxy-s24-exynos",
++        label: "Galaxy S24 / S24+ Exynos (SM-S921, SM-S926, s5e9945)",
++        models: &["SM-S921B", "SM-S926B"],
++        devices: &["e1s", "e2s"],
++        socs: &["s5e9945"],
++        platforms: &["s5e9945", "erd9945"],
++        config: &[
++            "gpu=auto",
++            "panel-fallback=1080x2340@120",
++            "width=720",
++            "height=1560",
++            "scale=2",
++            "hz=60",
++            "astc=0",
++            "ram-heap=1",
++            "idle-poll-us=200",
++            "cpu-ui-hold-ms=250",
++            "hw-backend-haptics=treble",
++            "hw-backend-fallback=1",
++            "boot-args-add=droidvm-gpu-clients=@apps oneios-fault-around=8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-cpufreq-classes=0x3c8 oneios-disable-jobs-add=com.apple.ReportCrash,com.apple.ReportCrash.Root,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.triald,com.apple.parsec-fbf",
++        ],
++        env: &["ONEIOS_CPU_FAST_FIRST=1"],
++        takeover: false,
++    },
+ ];
+ 
+ /// The table, in match order (the home device first).
+diff --git a/runtime/bridges/hw/test_hw_backend.rs b/runtime/bridges/hw/test_hw_backend.rs
+index ef09efe0..774e392b 100644
+--- a/runtime/bridges/hw/test_hw_backend.rs
++++ b/runtime/bridges/hw/test_hw_backend.rs
+@@ -103,6 +103,7 @@ fn host_device() {
+                     | "cell-iradio"
+                     | "ipsw-profile"
+                     | "touch-rim-mm"
++                    | "idle-poll-us"
+             );
+             assert!(device_key || key.starts_with("hw-backend"), "{c}");
+         }
+@@ -177,7 +178,7 @@ fn host_device() {
+     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
+     assert_eq!(
+         host_names(),
+-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7"
++        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s24-exynos"
+     );
+     for (model, dev, soc, want) in [
+         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
+@@ -314,8 +315,10 @@ fn host_device() {
+             ]
+             && s25p.takeover
+     );
+-    let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
++    let p = phone(&tmp, "s24", "SM-S921U", "e1q", "pineapple", "SM8650", "QTI");
+     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
++    let p = phone(&tmp, "s24x", "SM-S921B", "e1s", "erd9945", "s5e9945", "Samsung");
++    assert_eq!(detect(&p, &empty), ("galaxy-s24-exynos", "matched by ro.product.model=SM-S921B".to_owned()));
+     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
+     let (got, why) = detect(&p, &empty);
+     assert!(got == "galaxy-s25-ultra" && why.contains("ro.board.platform=SUN"));
 diff --git a/runtime/switches/src/lib.rs b/runtime/switches/src/lib.rs
 index 95d24aaf..ad84b5d7 100644
 --- a/runtime/switches/src/lib.rs
@@ -11,7 +99,7 @@ index 95d24aaf..ad84b5d7 100644
      Key { also: &["2"], ..flag("cpu-pin") },
      flag("cpu-fast-first"),
 diff --git a/runtime/xnuhost/src/config.rs b/runtime/xnuhost/src/config.rs
-index 896f8d17..4ba0d8d1 100644
+index 896f8d17..470c5086 100644
 --- a/runtime/xnuhost/src/config.rs
 +++ b/runtime/xnuhost/src/config.rs
 @@ -711,6 +711,7 @@ const GIVEN_KEYS: &[&str] = &[
@@ -47,14 +135,25 @@ index 896f8d17..4ba0d8d1 100644
              "spin-task" => self.spin_task = Some(number(value, 0, 1000)?),
              "cpu-pin" => {
                  self.cpu_pin = match value {
-@@ -2242,6 +2247,7 @@ impl Config {
+@@ -2242,6 +2247,10 @@ impl Config {
          take!(self, image, "blk-late-flush", blk_late_flush);
          take!(self, image, "perf-log", perf_log);
          take!(self, image, "spin-host", spin_host);
 +        take!(self, image, "idle-poll-us", idle_poll_us);
++        if !self.given("idle-poll-us") && !image.given("idle-poll-us") && device.given("idle-poll-us") {
++            self.idle_poll_us = device.idle_poll_us;
++        }
          take!(self, image, "gpu-level", gpu_level);
          take!(self, image, "gpu-priority", gpu_priority);
          take!(self, image, "spin-task", spin_task);
+@@ -3337,6 +3346,7 @@ fn device_key(key: &str) -> bool {
+             | "cell-iradio"
+             | "s26-cellular"
+             | "touch-rim-mm"
++            | "idle-poll-us"
+     ) || key.starts_with("hw-backend")
+ }
+ 
 diff --git a/runtime/xnuhost/src/cpu.rs b/runtime/xnuhost/src/cpu.rs
 index d79f77d8..595fc4fc 100644
 --- a/runtime/xnuhost/src/cpu.rs
