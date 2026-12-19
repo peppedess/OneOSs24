@@ -2,6 +2,7 @@
 # Log della sessione iOS sull'S24 (da lanciare come root, con iOS spento):
 #   /sdcard/Download/s24-log-HHMM.txt   riassunto: GPU, crash, riavvii di SpringBoard/backboardd, prestazioni
 #   /sdcard/Download/s24-full-HHMM.txt  il log di xnuhost (gli ultimi 15 MB)
+#   /sdcard/Download/s24-ios-HHMM.txt   il log di iOS (os_log, gli ultimi 12 MB), se c'è
 S=/data/local/tmp/oneios/session; L=$S/xnuhost.log
 T=$(date +%H%M)
 O=/sdcard/Download/s24-log-$T.txt
@@ -23,6 +24,12 @@ echo "== chi va in crash"; grep -oE "crashed: [^.]+" $L | sort | uniq -c | sort 
 echo "== cronologia processi (crash, uscite, riavvii UI)"
 grep -E "crashed:|sheng-exit: |Process\[|framebuffer opened|GATE open|guest ready|jetsam|watchdog|SIGSEGV|SIGBUS|SIGKILL" $L | grep -v "native-sandbox-grant" | cut -c1-260 | tail -n 120
 echo "== errori GPU"; grep -iE "amdgpu.*(fail|refused|error|EINVAL)|GPU hang|ring.*timeout|guilty|copy failed" $L | cut -c1-200 | sort | uniq -c | sort -rn | head -n 20
+echo "== processi che ripartono"
+echo "avvii di bluetoothd: $(grep -c 'bluetoothd gets BT_HCI_TRANSPORT' $L)"
+echo "corpse (crash/kill): $(grep -c 'EXC_CORPSE_NOTIFY' $L)"
+echo "crash per pc:"; grep -oE "trap kind [0-9]+ signal [0-9]+ far 0x[0-9a-f]+" $L | sort | uniq -c | sort -rn | head -n 8
+grep -E "oneios-kill:" $L | sed -E 's/^\[ *[0-9.]+\] guest +//; s/\[[0-9]+\]//g' | sort | uniq -c | sort -rn | head -n 10
+grep -E "tasks: 60 s:" $L | cut -c1-200
 echo "== idle polling"; grep -E "idle vCPU polls|idle polling" $L | cut -c1-300
 echo "== risvegli e RPC (oneios-perf)"; grep -E "oneios-perf: +(wake|rpc)" $L | tail -n 24 | cut -c1-400
 echo "== fault e lock TLB (oneios-perf)"; grep -E "oneios-perf: 30 s:" $L | tail -n 6 | cut -c1-700
@@ -32,6 +39,8 @@ echo "== host GPU"; grep -E "gpu: [0-9]+ s host" $L | tail -n 8 | cut -c1-300
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
 tail -c 15000000 $L > $F
-for f in $O $F; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
-echo; grep -A3 "== conteggi" $O; grep -A4 "== idle polling" $O | cut -c1-160
-echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F
+I=/sdcard/Download/s24-ios-$T.txt
+if [ -r $S/ioslog.log ]; then tail -c 12000000 $S/ioslog.log > $I; else I=; fi
+for f in $O $F $I; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
+echo; grep -A3 "== conteggi" $O; grep -A3 "== processi che ripartono" $O | cut -c1-160
+echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F $I
