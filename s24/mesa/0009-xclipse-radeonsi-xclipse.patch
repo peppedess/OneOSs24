@@ -5189,10 +5189,10 @@ index 8153557..4e61e4f 100644
  
  /* Same as amdgpu_bo_real except this BO isn't destroyed when its reference count drops to 0.
 diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
-index d015dba..91d4535 100644
+index d015dba..e079b45 100644
 --- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
 +++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
-@@ -559,6 +559,14 @@ amdgpu_ctx_query_reset_status(struct radeon_winsys_ctx *rwctx, bool full_reset_o
+@@ -559,6 +559,16 @@ amdgpu_ctx_query_reset_status(struct radeon_winsys_ctx *rwctx, bool full_reset_o
  
  static bool amdgpu_cs_has_user_fence(struct amdgpu_cs *acs)
  {
@@ -5201,13 +5201,15 @@ index d015dba..91d4535 100644
 +    * runs a raw-MMIO TLB flush that can take the whole phone down. It is the only CS-time GART bind
 +    * a graphics submit can reach. The vendor driver never sends the chunk; neither does RADV here.
 +    * Without it amdgpu_fence_wait() asks the kernel instead of reading the fence memory. */
-+   if (acs->aws->info.pci_id == 0x73a0)
++   /* OneiOS: only on the real device. In a virtio guest the host (xnuhost) binds the user fence once
++    * per context, and OneiOS used it before this port; keep that path there. */
++   if (acs->aws->info.pci_id == 0x73a0 && !acs->aws->info.is_virtio)
 +      return false;
 +
     return acs->ip_type == AMD_IP_GFX ||
            acs->ip_type == AMD_IP_COMPUTE ||
            acs->ip_type == AMD_IP_SDMA;
-@@ -1965,7 +1973,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
+@@ -1965,7 +1975,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
           amdgpu_set_bo_seq_no(queue_index, bo, next_seq_no);
  
        if (queue_type != USERQ) {
@@ -5216,7 +5218,7 @@ index d015dba..91d4535 100644
              amdgpu_add_to_kernel_bo_list(&bo_list[num_submit_real_buffers++], bo, buffer->usage);
        } else {
           vm_timeline_point = MAX2(vm_timeline_point, get_real_bo(bo)->vm_timeline_point);
-@@ -1995,7 +2003,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
+@@ -1995,7 +2005,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
           amdgpu_set_bo_seq_no(queue_index, bo, next_seq_no);
  
        if (queue_type != USERQ) {
@@ -5225,7 +5227,7 @@ index d015dba..91d4535 100644
              amdgpu_add_to_kernel_bo_list(&bo_list[num_submit_real_buffers++], bo, buffer->usage);
        } else {
           vm_timeline_point = MAX2(vm_timeline_point, get_real_bo(bo)->vm_timeline_point);
-@@ -2019,7 +2027,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
+@@ -2019,7 +2029,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
        struct amdgpu_cs_buffer *buffer = &real_buffers[i];
  
        if (queue_type != USERQ) {
