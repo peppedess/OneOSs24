@@ -1,0 +1,780 @@
+diff --git a/runtime/switches/src/lib.rs b/runtime/switches/src/lib.rs
+index 95d24aaf..ad84b5d7 100644
+--- a/runtime/switches/src/lib.rs
++++ b/runtime/switches/src/lib.rs
+@@ -1099,6 +1099,7 @@ pub const KEYS: &[Key] = &[
+     int("perf-log", 0, 86400),
+     int("spin-host", 0, 1000),
+     int("spin-task", 0, 1000),
++    int("idle-poll-us", 0, 2000),
+     int("touch-rim-mm", 0, 20),
+     Key { also: &["2"], ..flag("cpu-pin") },
+     flag("cpu-fast-first"),
+diff --git a/runtime/xnuhost/src/config.rs b/runtime/xnuhost/src/config.rs
+index 896f8d17..4ba0d8d1 100644
+--- a/runtime/xnuhost/src/config.rs
++++ b/runtime/xnuhost/src/config.rs
+@@ -711,6 +711,7 @@ const GIVEN_KEYS: &[&str] = &[
+     "cpu-pin",
+     "cpu-fast-first",
+     "cpu-pin-core-ctl",
++    "idle-poll-us",
+     "wifi-cell-if-no-wifi",
+     "cell-iradio",
+     "native-cellular",
+@@ -1009,6 +1010,8 @@ pub struct Config {
+     /// task.rs: microseconds a vCPU (spin-host) and an iOS thread (spin-task) spin for the other side of a hand-off
+     /// before they sleep in a futex; None = task's defaults
+     pub spin_host: Option<u32>,
++    /// cpu.rs: idle-poll-us, the most an idle vCPU polls for an interrupt before it sleeps (0: never, the default)
++    pub idle_poll_us: u32,
+     pub spin_task: Option<u32>,
+     pub cpu_pin: CpuPin,
+     /// cpu-fast-first=0|1: order P vCPUs fastest host core first (None: ONEIOS_CPU_FAST_FIRST env decides).
+@@ -1511,6 +1514,7 @@ impl Config {
+             blk_late_flush: true,
+             perf_log: None,
+             spin_host: None,
++            idle_poll_us: 0,
+             spin_task: None,
+             cpu_pin: CpuPin::On,
+             cpu_fast_first: None,
+@@ -1806,6 +1810,7 @@ impl Config {
+             "blk-late-flush" => self.blk_late_flush = flag(value)?,
+             "perf-log" => self.perf_log = Some(number(value, 0, 86400)?),
+             "spin-host" => self.spin_host = Some(number(value, 0, 1000)?),
++            "idle-poll-us" => self.idle_poll_us = number(value, 0, 2000)?,
+             "spin-task" => self.spin_task = Some(number(value, 0, 1000)?),
+             "cpu-pin" => {
+                 self.cpu_pin = match value {
+@@ -2242,6 +2247,7 @@ impl Config {
+         take!(self, image, "blk-late-flush", blk_late_flush);
+         take!(self, image, "perf-log", perf_log);
+         take!(self, image, "spin-host", spin_host);
++        take!(self, image, "idle-poll-us", idle_poll_us);
+         take!(self, image, "gpu-level", gpu_level);
+         take!(self, image, "gpu-priority", gpu_priority);
+         take!(self, image, "spin-task", spin_task);
+diff --git a/runtime/xnuhost/src/cpu.rs b/runtime/xnuhost/src/cpu.rs
+index d79f77d8..595fc4fc 100644
+--- a/runtime/xnuhost/src/cpu.rs
++++ b/runtime/xnuhost/src/cpu.rs
+@@ -221,6 +221,8 @@ pub struct Vcpu {
+     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
+     pub kind: AtomicU8,
+     pub perf: Perf,
++    /// idle-poll-us: this vCPU's polling window in counter ticks ([`idle`]; 0 until its first idle).
++    pub idle_poll: AtomicU64,
+ }
+ 
+ impl Vcpu {
+@@ -259,6 +261,7 @@ impl Vcpu {
+             gap_wait_ns: AtomicU64::new(0),
+             kind: AtomicU8::new(0),
+             perf: Perf::new(),
++            idle_poll: AtomicU64::new(0),
+         }
+     }
+ 
+@@ -600,6 +603,37 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
+     v.own_uclamp_at.store(now_ticks, Relaxed);
+ }
+ 
++/// idle-poll-us (the S24 Exynos port, 2026-12-19): the most an idle vCPU's thread polls for an interrupt before it
++/// sleeps on its futex, in counter ticks (0: never, the old way). KVM's halt polling (halt_poll_ns) for the same
++/// reason: a Mach RPC is two wakes of an idle vCPU (docs/booter.md 2.6d), and on the Galaxy S24 (Exynos 2400) the
++/// guest's `oneios-perf: wake:` line measured IPI sent -> interrupt taken at 0.8-1.7 ms a wake (the futex wake of a
++/// thread whose core went into a deep idle state), with the vCPUs 30-70% idle. Each vCPU adapts its window like KVM:
++/// a wake inside the window or soon after it (within the most) grows it, a long sleep shrinks it, never below 1/16.
++pub static IDLE_POLL_MAX: AtomicU64 = AtomicU64::new(0);
++/// Counts for the stop report: idles that ended inside the poll, idles that slept.
++pub static IDLE_POLL_HITS: AtomicU64 = AtomicU64::new(0);
++pub static IDLE_POLL_SLEPT: AtomicU64 = AtomicU64::new(0);
++
++/// session: idle-poll-us (us) as counter ticks.
++pub fn set_idle_poll(us: u32) {
++    IDLE_POLL_MAX.store(u64::from(us) * counter_hz() / 1_000_000, Relaxed);
++}
++
++/// The next polling window after an idle: `hit` (the interrupt came while polling), else how long it slept
++/// (`slept`, ticks). Pure; unit-tested.
++pub fn next_idle_poll(window: u64, max: u64, hit: bool, slept: u64) -> u64 {
++    let floor = (max / 16).max(1);
++    if max == 0 {
++        0
++    } else if hit {
++        window.clamp(floor, max)
++    } else if slept <= max {
++        window.saturating_mul(2).clamp(floor, max)
++    } else {
++        (window / 2).clamp(floor, max)
++    }
++}
++
+ /// cpu-ui-hold-ms in counter ticks. The session sets this before starting vCPUs.
+ pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -1136,6 +1170,29 @@ mod machine {
+         if session::stopping() {
+             park_stopping(v);
+         }
++        // idle-poll-us: poll the interrupt word for this vCPU's window before sleeping (see IDLE_POLL_MAX); a due timer
++        // ends the poll early, the loop below delivers it.
++        let poll_max = IDLE_POLL_MAX.load(Relaxed);
++        let mut poll_hit = false;
++        let poll_began = counter();
++        if poll_max != 0 && v.cpu.irq_pending.load(Acquire) == 0 {
++            let mut window = v.idle_poll.load(Relaxed);
++            if window == 0 {
++                window = poll_max;
++            }
++            let end = poll_began + window.min(poll_max);
++            loop {
++                if v.cpu.irq_pending.load(Acquire) != 0 {
++                    poll_hit = true;
++                    break;
++                }
++                let now = counter();
++                if now >= end || (v.timer_armed.load(Acquire) && now >= v.timer_deadline.load(Relaxed)) {
++                    break;
++                }
++                core::hint::spin_loop();
++            }
++        }
+         while v.cpu.irq_pending.load(Acquire) == 0 {
+             if session::stopping() {
+                 park_stopping(v);
+@@ -1158,6 +1215,15 @@ mod machine {
+             }
+             futex(&v.cpu.irq_pending, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, 0, Some(&step));
+         }
++        if poll_max != 0 {
++            let window = match v.idle_poll.load(Relaxed) {
++                0 => poll_max,
++                w => w,
++            };
++            let slept = counter().saturating_sub(poll_began);
++            v.idle_poll.store(next_idle_poll(window, poll_max, poll_hit, slept), Relaxed);
++            (if poll_hit { &IDLE_POLL_HITS } else { &IDLE_POLL_SLEPT }).fetch_add(1, Relaxed);
++        }
+         v.idle.store(0, Release);
+         v.perf.count(crate::perf::Count::TicksIdle, counter() - began);
+     }
+@@ -2335,4 +2401,16 @@ int main(void)
+             assert_eq!(v.timer_host_at.load(Acquire), 0);
+         }
+     }
++
++    #[test]
++    fn idle_poll_window_grows_on_short_sleeps_and_shrinks_on_long_ones() {
++        use super::next_idle_poll;
++        let max = 4800; // 200 us at 24 MHz
++        assert_eq!(next_idle_poll(1200, 0, false, 10), 0);
++        assert_eq!(next_idle_poll(1200, max, true, 0), 1200);
++        assert_eq!(next_idle_poll(1200, max, false, 4000), 2400);
++        assert_eq!(next_idle_poll(4800, max, false, 100), 4800);
++        assert_eq!(next_idle_poll(4800, max, false, 10 * max), 2400);
++        assert_eq!(next_idle_poll(300, max, false, 10 * max), 300); // the floor, max / 16
++    }
+ }
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+index 1445939f..b83d374a 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+@@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
+ /// The DRM driver names taken: "amdgpu" ([F] the A56 fork's docs/a56-guide.md: "amdgpu (v3.49.0) over
+ /// /dev/dri/renderD128"); "sgpu", Samsung's own name for its Xclipse driver in its kernel sources, is a guess.
+ pub const DRIVERS: [&str; 2] = ["amdgpu", "sgpu"];
++/// Whether the ram-heap user fence fallback was logged (once per process).
++static HEAP_USER_FENCE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// union drm_amdgpu_gem_create (amdgpu_drm.h): in { bo_size, alignment, domains, domain_flags }; out { handle } in
++/// the first word.
++#[repr(C)]
++#[derive(Default)]
++struct GemCreateArgs {
++    bo_size: u64,
++    alignment: u64,
++    domains: u64,
++    domain_flags: u64,
++}
++const DRM_IOCTL_AMDGPU_GEM_CREATE_UF: u32 = xh_core::ioctl::iowr(b'd', 0x40, std::mem::size_of::<GemCreateArgs>());
++/// union drm_amdgpu_gem_mmap: in { u32 handle, pad }; out { u64 addr_ptr } (the offset to mmap the DRM file at).
++const DRM_IOCTL_AMDGPU_GEM_MMAP_UF: u32 = xh_core::ioctl::iowr(b'd', 0x40 + 0x01, 8);
++const UF_PAGE: u64 = 4096;
++
++/// A user fence copied from the host's page (src, the kernel writes it) to the guest's (dst, its Mesa reads it).
++struct UfMirror {
++    ctx: u32,
++    ring: u32,
++    src: usize,
++    dst: usize,
++}
++
++/// Every context's user fences (ram-heap). The waiter thread (fences.rs) copies a context's when its ring fences
++/// retire, so they are kept here rather than in the state its lock guards.
++static USER_FENCES: Mutex<Vec<UfMirror>> = Mutex::new(Vec::new());
++
++/// Copies the user fences of guest context `ctx` to the guest (64-bit values, as the GPU writes them).
++pub(crate) fn mirror_user_fences(ctx: u32) {
++    let m = xh_core::thread::lock(&USER_FENCES);
++    for e in m.iter().filter(|e| e.ctx == ctx) {
++        // SAFETY: both are 8-byte aligned words of pages mapped by the context's HostFence, which removes its entries
++        // (under this lock) before it unmaps them.
++        unsafe { std::ptr::write_volatile(e.dst as *mut u64, std::ptr::read_volatile(e.src as *const u64)) };
++    }
++}
++
++/// A context's one-page GTT BO for its user fences (one 8-byte slot a ring), mapped here, and its mappings of the
++/// guest pages its Mesa reads them from.
++struct HostFence {
++    ctx: u32,
++    handle: u32,
++    map: usize,
++    /// the guest's pages mapped here, by (RAM chunk, offset of the page in it)
++    pages: HashMap<(u32, u64), usize>,
++}
++
++impl Drop for HostFence {
++    fn drop(&mut self) {
++        xh_core::thread::lock(&USER_FENCES).retain(|e| e.ctx != self.ctx);
++        // SAFETY: our own one-page mappings, unmapped once, after no entry names them.
++        unsafe {
++            libc::munmap(self.map as *mut libc::c_void, UF_PAGE as usize);
++            for &p in self.pages.values() {
++                libc::munmap(p as *mut libc::c_void, UF_PAGE as usize);
++            }
++        }
++    }
++}
++
++/// One shared page of `fd` at `offset`, read-write.
++fn map_page(fd: RawFd, offset: u64) -> Result<usize, String> {
++    // SAFETY: a new shared mapping at an address the kernel picks; nothing else is touched.
++    let p = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            UF_PAGE as usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            fd,
++            offset as libc::off_t,
++        )
++    };
++    if p == libc::MAP_FAILED {
++        return Err(format!("mmap: {}", std::io::Error::last_os_error()));
++    }
++    Ok(p as usize)
++}
+ /// The pool's first bytes that are never handed out (drm2kgsl's base guard: the same guest-visible layout).
+ use crate::gpu3d::{Pool, POOL_GUARD};
+ /// The most a QUERY_INFO may return (upstream's MAX_SIZE).
+@@ -173,6 +254,44 @@ fn prime_import(dev: &dyn Dev, fd: RawFd, dmabuf: RawFd) -> Result<u32, Errno> {
+     Ok(p.handle)
+ }
+ 
++/// The lines of the S24's GPU mapping log ([`Amdgpu::bo_va_op`]) so far, and the most of them.
++static VA_LOG: AtomicU32 = AtomicU32::new(0);
++const VA_LOG_MAX: u32 = 30000;
++
++/// AMDGPU_INFO_TIMESTAMP (amdgpu_drm.h)
++const INFO_TIMESTAMP: u32 = 0x05;
++/// AMDGPU_INFO_SENSOR (amdgpu_drm.h)
++const INFO_SENSOR: u32 = 0x1d;
++
++/// The guest's register reads (AMDGPU_INFO_READ_MMR_REG), by (offset, count, instance, flags): the first answer of each,
++/// read from the GPU once and then repeated.
++static MMR_CACHE: Mutex<Option<HashMap<[u32; 4], Vec<u8>>>> = Mutex::new(None);
++
++/// S24 (Exynos 2400, sgpu): the guest's queries that touch the GPU's registers from the CPU. If one lands while the
++/// kernel resets a hung GFX ring, with the GPU's power domain down, the read never completes on the bus (ITMON
++/// "G3D_P1 READ timeout"), the CPU takes an SError and Android panics (2026-12-18, `Kernel panic - not syncing:
++/// Asynchronous SError Interrupt`, xnuhost's thread on CPU7, target 0x2220A288). So these never reach the GPU from the
++/// guest: register reads after the first come from the cache, the timestamp is the CPU's clock in GPU ticks, and the
++/// sensors are refused. `None`: ask the GPU.
++fn guest_info_shield(q: &AmdgpuInfo, counter_khz: u32, value: &mut [u8]) -> Option<i32> {
++    match q.query {
++        AMDGPU_INFO_READ_MMR_REG => {
++            let cache = MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
++            let v = cache.as_ref()?.get(&q.arg)?;
++            let n = value.len().min(v.len());
++            value[..n].copy_from_slice(&v[..n]);
++            Some(0)
++        }
++        INFO_TIMESTAMP if value.len() >= 8 && counter_khz != 0 => {
++            let ticks = (xh_core::time::monotonic_ns() as u128 * counter_khz as u128 / 1_000_000) as u64;
++            value[..8].copy_from_slice(&ticks.to_le_bytes());
++            Some(0)
++        }
++        INFO_SENSOR => Some(-libc::EINVAL),
++        _ => None,
++    }
++}
++
+ fn neg(r: Result<(), Errno>) -> i32 {
+     r.err().map_or(0, |e| -e.0)
+ }
+@@ -183,6 +302,8 @@ fn neg(r: Result<(), Errno>) -> i32 {
+ pub struct Probe {
+     pub driver: String,
+     pub version: [i32; 3],
++    /// The DRM minor version the capset tells the guest ([`guest_drm_minor`]): the host's, or 49 on an older Xclipse.
++    pub guest_drm_minor: i32,
+     pub dev: InfoDevice,
+     /// (HW IP type, its ring count) of each IP with rings, in type order: the guest's virtio ring numbers (1 up)
+     /// follow this order (amdgpu_virtio_device.c virtio_ring_mapping).
+@@ -191,6 +312,8 @@ pub struct Probe {
+     pub capset: Vec<u8>,
+     pub gb_addr_config: u32,
+     pub gfx_ver: (u32, u32),
++    /// the GFX version the guest is told, when not the host's ([`guest_gfx`])
++    pub guest_gfx: Option<(u32, u32)>,
+     pub marketing: String,
+ }
+ 
+@@ -205,6 +328,76 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
+     }
+ }
+ 
++/// A number (e.g. "42") for the DRM minor version the capset tells the guest, whatever the host's; 0 or unset: the rule
++/// of [`guest_drm_minor`].
++pub const GUEST_DRM_MINOR_ENV: &str = "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR";
++/// The oldest amdgpu the guest's Mesa takes over virtio (userland/metal-amd patch 0007, ac_query_gpu_info).
++const GUEST_DRM_MINOR_MIN: i32 = 49;
++
++/// The DRM minor version the guest is told. The guest's Mesa refuses an amdgpu older than 3.49 over virtio
++/// (`amdgpu: DRM version is 3.42.0, but this driver is only compatible with 3.49.0 or later`, then "radeonsi: screen
++/// initialization failed"), and Samsung's sgpu says 3.42.0 on the Galaxy S24 (Exynos 2400, Xclipse 940; seen
++/// 2026-12-13) and the A55 (docs/a55.md). On an Xclipse (family 147) older than that the guest is told 3.49, so that
++/// radeonsi gets past the check; what 3.43-3.49 added and the host lacks then fails as the host's errno.
++/// [`GUEST_DRM_MINOR_ENV`] sets it outright.
++pub fn guest_drm_minor(d: &InfoDevice, version: [i32; 3]) -> i32 {
++    if let Some(n) = std::env::var(GUEST_DRM_MINOR_ENV).ok().and_then(|v| v.trim().parse::<i32>().ok()) {
++        if n > 0 {
++            return n;
++        }
++    }
++    if d.family == AMDGPU_FAMILY_XCLIPSE && version[0] == 3 && version[1] < GUEST_DRM_MINOR_MIN {
++        GUEST_DRM_MINOR_MIN
++    } else {
++        version[1]
++    }
++}
++
++pub const GUEST_GFX_ENV: &str = "ONEIOS_GPU_AMDGPU_GUEST_GFX";
++
++/// The GFX IP version the guest is told, when not the host's. Samsung's sgpu on the Galaxy S24 (Exynos 2400, Xclipse
++/// 940, RDNA3) says GFX 10.0 in AMDGPU_INFO_HW_IP_INFO (2026-12-17), and the guest's Mesa (0007) then takes the chip
++/// for a Rembrandt (GFX10_3): its shaders are compiled for the wrong ISA, and radeonsi's own lowering crashes on an
++/// argument GFX10_3 never declares (chronod, SIGSEGV at 0x14 in nir_builder_alu_instr_finish_and_insert). The A56's
++/// Xclipse 540, also RDNA3 and family 147, says 11.x. With GFX10_3 shaders the S24's GPU did not finish textured
++/// draws (fences retired after 6-60 s, 2026-12-18, once Mesa 0008 let them compile), so an Xclipse saying 10.x is
++/// told 11.0. [`GUEST_GFX_ENV`] sets it outright ("11.0") or keeps the host's ("host").
++pub fn guest_gfx(d: &InfoDevice, host: (u32, u32)) -> Option<(u32, u32)> {
++    // ... or the file <stage>/config/s24-gfx (no env var reaches xnuhost from xnuhost.conf)
++    let v = std::env::var(GUEST_GFX_ENV).ok().or_else(|| {
++        // the stage is /data inside xnuhost's own view (config.rs: separate_config_path)
++        ["/data/config/s24-gfx", "/data/local/tmp/oneios/config/s24-gfx"]
++            .iter()
++            .find_map(|p| std::fs::read_to_string(p).ok())
++    });
++    if let Some(v) = v {
++        let v = v.trim();
++        if v == "host" || v == "off" {
++            return None;
++        }
++        if let Some((a, b)) = v.split_once('.') {
++            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
++                return Some((a, b));
++            }
++        }
++    }
++    (d.family == AMDGPU_FAMILY_XCLIPSE && host.0 == 10).then_some((11, 0))
++}
++
++/// Rewrites a drm_amdgpu_info_hw_ip answer of the GFX or COMPUTE IP to the version the guest is told.
++pub fn tell_guest_gfx(value: &mut [u8], ip: u32, to: Option<(u32, u32)>) {
++    let Some((major, minor)) = to else { return };
++    if ip != AMDGPU_HW_IP_GFX && ip != AMDGPU_HW_IP_COMPUTE || value.len() < 8 {
++        return;
++    }
++    le::put_u32(value, 0, major);
++    le::put_u32(value, 4, minor);
++    // ip_discovery_version (major << 16 | minor << 8 | revision), when the kernel fills it
++    if value.len() >= 32 && le::u32(value, 28) != 0 {
++        le::put_u32(value, 28, (major << 16) | (minor << 8));
++    }
++}
++
+ /// Reads the node's figures (as virglrenderer's amdgpu_renderer_probe and amdgpu_renderer_create read them through
+ /// libdrm) and builds the DRM capset of K1.
+ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -285,7 +478,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+     }
+     // The header and the rest of u.amdgpu.
+     le::put_u32(&mut c, cap::VERSION_MAJOR, version[0] as u32);
+-    le::put_u32(&mut c, cap::VERSION_MINOR, version[1] as u32);
++    let guest_drm_minor = guest_drm_minor(&d, version);
++    le::put_u32(&mut c, cap::VERSION_MINOR, guest_drm_minor as u32);
+     le::put_u32(&mut c, cap::VERSION_PATCHLEVEL, version[2] as u32);
+     le::put_u32(&mut c, cap::CONTEXT_TYPE, cap::CONTEXT_AMDGPU);
+     le::put_u32(&mut c, cap::ADDRESS32_HI, address32_hi(&d));
+@@ -326,7 +520,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+     if timelines == 0 {
+         return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
+     }
+-    Ok(Probe { driver, version, dev: d, rings, timelines, capset: c, gb_addr_config: gb[0], gfx_ver, marketing })
++    let guest_gfx = guest_gfx(&d, gfx_ver);
++    Ok(Probe {
++        driver,
++        version,
++        guest_drm_minor,
++        guest_gfx,
++        dev: d,
++        rings,
++        timelines,
++        capset: c,
++        gb_addr_config: gb[0],
++        gfx_ver,
++        marketing,
++    })
+ }
+ 
+ /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
+@@ -406,6 +613,8 @@ struct Ring {
+ }
+ 
+ struct Context {
++    /// the guest's context id (the device's, as fences.rs knows it)
++    id: u32,
+     fd: OwnedFd,
+     name: String,
+     /// the response shmem: its resource, offset in the pool and size
+@@ -416,6 +625,8 @@ struct Context {
+     rings: Vec<Ring>,
+     /// ram-heap: this context's imports of the RAM's dma-bufs, by chunk (each imported once, on first use)
+     ram: HashMap<u32, u32>,
++    /// ram-heap: the one-page BO the kernel writes this context's user fences into (cs_submit_now)
++    uf: Option<HostFence>,
+ }
+ 
+ #[derive(Default)]
+@@ -529,13 +740,27 @@ impl Amdgpu {
+             format!("guest pages in udmabufs of up to {} MiB and {} runs", chunk_bytes >> 20, chunk_runs)
+         };
+         let d = &probe.dev;
++        let mut told = if probe.guest_drm_minor != probe.version[1] {
++            format!(
++                "; the guest is told DRM 3.{} (the host's 3.{}: the guest's Mesa takes 3.49 and later)",
++                probe.guest_drm_minor, probe.version[1]
++            )
++        } else {
++            String::new()
++        };
++        if let Some((a, b)) = probe.guest_gfx {
++            told += &format!(
++                "; the guest is told GFX {a}.{b} (the host says {}.{}; an Xclipse is RDNA3)",
++                probe.gfx_ver.0, probe.gfx_ver.1
++            );
++        }
+         let rings: Vec<String> = probe.rings.iter().map(|(ip, n)| format!("{}x{n}", ip_name(*ip))).collect();
+         log(
+             1,
+             &format!(
+                 "gpu: amdgpu on {node}: {} {}.{}.{}, device 0x{:04x} rev 0x{:02x} ext_rev 0x{:02x} family {} gfx {}.{}, \
+                  GPU addresses 0x{:x}-0x{:x} (high 0x{:x}-0x{:x}), GB_ADDR_CONFIG 0x{:08x}, rings {} ({} virtio rings); \
+-                 pool {} MiB; {pages}",
++                 pool {} MiB; {pages}{told}",
+                 probe.driver,
+                 probe.version[0],
+                 probe.version[1],
+@@ -707,7 +932,19 @@ impl Amdgpu {
+             query: le::u32(req, i + 12),
+             arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
+         };
+-        let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
++        let mut r = match guest_info_shield(&q, self.probe.dev.gpu_counter_freq, &mut value) {
++            Some(r) => r,
++            None => {
++                let r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
++                if r >= 0 && q.query == AMDGPU_INFO_READ_MMR_REG {
++                    MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(q.arg, value.clone());
++                }
++                r
++            }
++        };
++        if r >= 0 && q.query == AMDGPU_INFO_HW_IP_INFO {
++            tell_guest_gfx(&mut value, q.arg[0], self.probe.guest_gfx);
++        }
+         if r < 0 && q.query == AMDGPU_INFO_MEMORY {
+             let mut vg = InfoVramGtt::default();
+             if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
+@@ -859,6 +1096,28 @@ impl Amdgpu {
+                 r
+             }
+         };
++        if VA_LOG.fetch_add(1, Ordering::Relaxed) < VA_LOG_MAX {
++            // S24: every GPU mapping the guest asks for, to set beside the kernel's page faults (dmesg "[gfxhub] page
++            // fault ... in page starting at address 0x0000800101c26000"): the address there is this VA without its
++            // top 16 bits.
++            let chunks = c.objects.get(&res).map_or(String::new(), |o| {
++                Self::va_pieces(o, offset, size, va)
++                    .iter()
++                    .map(|p| format!(" h{}+0x{:x}@0x{:x}/0x{:x}", p.handle, p.offset_in_bo, p.va_address, p.map_size))
++                    .collect()
++            });
++            (self.log)(
++                1,
++                &format!(
++                    "gpu: va {} op {op} res {res} off 0x{offset:x} size 0x{size:x} va 0x{:x}..0x{:x} flags 0x{flags:x} \
++                     -> {}{chunks}",
++                    c.name,
++                    va & 0xffff_ffff_ffff,
++                    (va + size) & 0xffff_ffff_ffff,
++                    neg(r)
++                ),
++            );
++        }
+         if let Err(e) = r {
+             self.async_error(c);
+             err!(
+@@ -885,8 +1144,10 @@ impl Amdgpu {
+ 
+     fn cs_submit_now(&self, c: &mut Context, req: &[u8], len: usize) -> Result<(), Errno> {
+         let (ctx_id, n, ring_idx) = (le::u32(req, CS_CTX_ID), le::u32(req, CS_NUM_CHUNKS), le::u32(req, CS_RING_IDX));
++        mirror_user_fences(c.id);
++        let cname = c.name.clone();
+         let bad = |why: String| {
+-            err!(self, "gpu: amdgpu: context {}: CS_SUBMIT refused: {why}", c.name);
++            err!(self, "gpu: amdgpu: context {}: CS_SUBMIT refused: {why}", cname);
+             Err(Errno(libc::EINVAL))
+         };
+         if n > CS_MAX_NUM_CHUNKS {
+@@ -963,6 +1224,31 @@ impl Amdgpu {
+                         return bad(format!("user fence: no resource {res} or offset {offset} outside it"));
+                     };
+                     let at = p.base + (offset - p.offset);
++                    if self.heap {
++                        // ram-heap: the guest's fence is in the RAM's shared import (4 MiB or more), and amdgpu's CS
++                        // takes a user fence only in a BO of exactly one page (amdgpu_cs_p1_user_fence: EINVAL for
++                        // any other size; every submission failed so on the Galaxy S24, 2026-12-13). So the kernel
++                        // writes it into a one-page BO of this context's, and the value is copied to the guest's
++                        // page whenever the ring's fences retire, the guest queries one, or it submits again.
++                        match self.heap_user_fence(c, ring_idx, p.handle, at) {
++                            Ok(f) => {
++                                fence = f;
++                                chunks.push(CsChunk { chunk_id: id, length_dw: 2, chunk_data: 0 });
++                            }
++                            Err(why) => {
++                                if !HEAP_USER_FENCE_SAID.swap(true, Ordering::Relaxed) {
++                                    (self.log)(
++                                        0,
++                                        &format!(
++                                            "gpu: amdgpu: ram-heap: no host page for the guest's user fences ({why}); \
++                                             they are left out of its submissions"
++                                        ),
++                                    );
++                                }
++                            }
++                        }
++                        continue;
++                    }
+                     if at > u32::MAX as u64 {
+                         return bad(format!("user fence offset {at} over 32 bits"));
+                     }
+@@ -1193,6 +1479,52 @@ impl Amdgpu {
+         Ok(Some(rsp))
+     }
+ 
++    /// ram-heap: the fence chunk for a user fence the guest put at `at` in its RAM import `handle`: a slot of the
++    /// context's one-page host BO (made on first use), copied to the guest's word by [`mirror_user_fences`].
++    fn heap_user_fence(&self, c: &mut Context, ring: u32, handle: u32, at: u64) -> Result<CsChunkFence, String> {
++        let chunk = c.ram.iter().find(|(_, h)| **h == handle).map(|(k, _)| *k).ok_or("not a RAM import")?;
++        let fd = *self.ram_chunks.get(chunk as usize).ok_or("no such RAM dma-buf")?;
++        let drm = c.fd.as_raw_fd();
++        if c.uf.is_none() {
++            let mut g = GemCreateArgs {
++                bo_size: UF_PAGE,
++                alignment: UF_PAGE,
++                domains: AMDGPU_GEM_DOMAIN_GTT as u64,
++                domain_flags: AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED,
++            };
++            call(&*self.dev, drm, DRM_IOCTL_AMDGPU_GEM_CREATE_UF, &mut g).map_err(|e| format!("GEM_CREATE: {e}"))?;
++            let bo = g.bo_size as u32; // out.handle
++            let mut m: u64 = bo as u64; // in.handle, then out.addr_ptr
++            call(&*self.dev, drm, DRM_IOCTL_AMDGPU_GEM_MMAP_UF, &mut m).map_err(|e| format!("GEM_MMAP: {e}"))?;
++            let map = map_page(drm, m)?;
++            c.uf = Some(HostFence { ctx: c.id, handle: bo, map, pages: HashMap::new() });
++            (self.log)(
++                1,
++                &format!(
++                    "gpu: amdgpu: context {}: ram-heap: its user fences go through a one-page host BO, copied to the \
++                     guest's page as its fences retire",
++                    c.name
++                ),
++            );
++        }
++        let uf = c.uf.as_mut().unwrap();
++        let page = at & !(UF_PAGE - 1);
++        let base = match uf.pages.get(&(chunk, page)) {
++            Some(&b) => b,
++            None => {
++                let b = map_page(fd, page)?;
++                uf.pages.insert((chunk, page), b);
++                b
++            }
++        };
++        let slot = (ring as u64 * 8) % UF_PAGE;
++        let (src, dst) = (uf.map + slot as usize, base + (at - page) as usize);
++        let mut m = xh_core::thread::lock(&USER_FENCES);
++        m.retain(|e| !(e.ctx == uf.ctx && e.ring == ring));
++        m.push(UfMirror { ctx: uf.ctx, ring, src, dst });
++        Ok(CsChunkFence { handle: uf.handle, offset: slot as u32 })
++    }
++
+     fn query_fence(&self, c: &Context, req: &[u8]) -> Result<Option<Rsp>, Errno> {
+         let mut rsp = self.rsp(c, req, QF_RSP_SIZE)?;
+         let id = le::u32(req, QF_CTX_ID);
+@@ -1220,6 +1552,7 @@ impl Amdgpu {
+         };
+         let mut w = WaitCs { handle: fence, timeout: deadline, ip_type: ip, ip_instance: inst, ring, ctx_id: id };
+         let r = call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_WAIT_CS, &mut w);
++        mirror_user_fences(c.id);
+         rsp.set_ret(neg(r));
+         if r.is_ok() && w.handle == 0 {
+             le::put_u32(&mut rsp.0, RSP, 1); // out.status 0: done
+@@ -1465,6 +1798,7 @@ impl Gpu3d for Amdgpu {
+         st.ctx.insert(
+             id,
+             Context {
++                id,
+                 fd,
+                 name,
+                 shmem: None,
+@@ -1473,6 +1807,7 @@ impl Gpu3d for Amdgpu {
+                 amd: HashSet::new(),
+                 rings: vec![Ring::default(); self.probe.timelines as usize],
+                 ram: HashMap::new(),
++                uf: None,
+             },
+         );
+         Ok(())
+@@ -1622,6 +1957,9 @@ impl Gpu3d for Amdgpu {
+         let mut guard = self.st();
+         let st = &mut *guard;
+         let Some(r) = st.res.remove(&res) else { return };
++        if VA_LOG.fetch_add(1, Ordering::Relaxed) < VA_LOG_MAX {
++            (self.log)(1, &format!("gpu: va unref res {res}"));
++        }
+         for c in st.ctx.values_mut() {
+             if let Some(o) = c.objects.remove(&res) {
+                 self.close_obj(c.fd.as_raw_fd(), &o);
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs b/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs
+index 393e4da3..cc90ff62 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs
+@@ -56,6 +56,8 @@ impl Shared {
+         f.retired.fetch_add(1, Ordering::Relaxed);
+         f.sum_us.fetch_add(took_us, Ordering::Relaxed);
+         f.max_us.fetch_max(took_us, Ordering::Relaxed);
++        // ram-heap: the guest's user fences are the host's pages until copied (gpu3d_amdgpu.rs)
++        super::mirror_user_fences(ctx);
+         let r = lock(&self.retire).clone();
+         if let Some(r) = r {
+             r(ctx, ring, fence);
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs b/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
+index d55d2a79..2bed7417 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
+@@ -516,9 +516,8 @@ fn heap_mode_imports_the_ram_dma_buf_once_per_context() {
+     let s = rig.stand.st().submissions[0].clone();
+     assert_eq!(s.bo_list.len(), 1, "one handle, named once");
+     assert_eq!(s.bo_list[0].bo_priority, 3);
+-    let f = s.fence.unwrap();
+-    assert_eq!(f.handle, s.bo_list[0].bo_handle);
+-    assert_eq!(f.offset, (502 * PAGE + 16) as u32, "the second run's offset in the RAM dma-buf");
++    assert!(s.fence.is_none(), "ram-heap: no user fence (amdgpu takes one only in a one-page BO)");
++    assert!(said("no host page for the guest's user fences"));
+     // A surface in two contexts: each imports the RAM once, and unref keeps the shared handle for the context.
+     let e = [Entry::new(RAM_PHYS + 400 * PAGE, PAGE as u32)];
+     g.create_blob(0, 7, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_GUEST_HANDLE, 0, PAGE, &e).unwrap();
+@@ -1379,3 +1378,35 @@ fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
+     selftest::run(st, NODE, false, log_line).unwrap();
+     assert!(said("device 0x73a0"));
+ }
++
++#[test]
++fn ram_heap_user_fences_are_copied_to_the_guest_and_forgotten_with_their_context() {
++    let src = Box::new(0x1234_5678_9abc_u64);
++    let mut dst = Box::new(0u64);
++    let (s, d) = (&*src as *const u64 as usize, &mut *dst as *mut u64 as usize);
++    xh_core::thread::lock(&USER_FENCES).push(UfMirror { ctx: 900, ring: 1, src: s, dst: d });
++    mirror_user_fences(901);
++    assert_eq!(*dst, 0, "another context's fences are left alone");
++    mirror_user_fences(900);
++    assert_eq!(*dst, 0x1234_5678_9abc);
++    xh_core::thread::lock(&USER_FENCES).retain(|e| e.ctx != 900);
++    assert!(!xh_core::thread::lock(&USER_FENCES).iter().any(|e| e.ctx == 900));
++}
++
++#[test]
++fn an_xclipse_saying_gfx_10_is_told_gfx_11() {
++    let mut d = InfoDevice { family: AMDGPU_FAMILY_XCLIPSE, ..Default::default() };
++    assert_eq!(guest_gfx(&d, (10, 0)), Some((11, 0)));
++    assert_eq!(guest_gfx(&d, (11, 0)), None, "an Xclipse saying 11.x keeps it");
++    d.family = 0x92;
++    assert_eq!(guest_gfx(&d, (10, 3)), None, "a Rembrandt keeps its 10.3");
++    let mut v = vec![0u8; 32];
++    le::put_u32(&mut v, 0, 10);
++    le::put_u32(&mut v, 28, 10 << 16);
++    tell_guest_gfx(&mut v, AMDGPU_HW_IP_GFX, Some((11, 0)));
++    assert_eq!((le::u32(&v, 0), le::u32(&v, 4), le::u32(&v, 28)), (11, 0, 11 << 16));
++    let mut w = vec![0u8; 32];
++    le::put_u32(&mut w, 0, 10);
++    tell_guest_gfx(&mut w, 2, Some((11, 0)));
++    assert_eq!(le::u32(&w, 0), 10, "another IP (DMA) is left alone");
++}
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs b/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs
+index 57a12d66..2b6461f1 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs
+@@ -347,6 +347,7 @@ pub const AMDGPU_VM_PAGE_READABLE: u32 = 1 << 1;
+ pub const AMDGPU_VM_PAGE_EXECUTABLE: u32 = 1 << 3;
+ pub const AMDGPU_VM_PAGE_PRT: u32 = 1 << 4;
+ pub const AMDGPU_HW_IP_GFX: u32 = 0;
++pub const AMDGPU_HW_IP_COMPUTE: u32 = 1;
+ pub const AMDGPU_HW_IP_NUM: u32 = 10;
+ pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
+ pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
+diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
+index 5bf36ec3..a5fe489f 100644
+--- a/runtime/xnuhost/src/session.rs
++++ b/runtime/xnuhost/src/session.rs
+@@ -596,6 +596,10 @@ fn set_switches(config: &Config) {
+     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
+     crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
+     crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
++    crate::cpu::set_idle_poll(config.idle_poll_us);
++    if config.idle_poll_us != 0 {
++        logi!("cpu: an idle vCPU polls up to {} us for an interrupt before it sleeps (idle-poll-us)", config.idle_poll_us);
++    }
+     crate::frame_path::set_probe(config.frame_gap_probe);
+ }
+ 
+@@ -1096,6 +1100,16 @@ fn end_session() -> i32 {
+             v.stat.traps.get()
+         );
+     }
++    if cpu::IDLE_POLL_MAX.load(Ordering::Relaxed) != 0 {
++        let (hits, slept) =
++            (cpu::IDLE_POLL_HITS.load(Ordering::Relaxed), cpu::IDLE_POLL_SLEPT.load(Ordering::Relaxed));
++        logi!(
++            "cpu: idle polling: {} idles ended by an interrupt inside the poll, {} slept (windows now {:?} ticks)",
++            hits,
++            slept,
++            cpu::vcpus().iter().take(cpu::ncpu()).map(|v| v.idle_poll.load(Ordering::Relaxed)).collect::<Vec<_>>()
++        );
++    }
+     sysreg::stats_log(); // which trapped instructions kept the vCPUs busy
+     perf::log(true); // what the trap path cost, step by step (perf.rs)
+     blk::report_all(); // what each disk did, its flushes and their time (blk.rs)
