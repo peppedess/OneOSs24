@@ -51,7 +51,7 @@ for t in $(ls -t /data/tombstones/tombstone_[0-9]* 2>/dev/null | grep -v "\.pb$"
 done
 echo "== logcat crash"; logcat -b crash -d -t 120 2>/dev/null | cut -c1-260
 echo "== logcat fotocamera (le ultime righe del provider)"; logcat -b main,system -d 2>/dev/null | grep -iE "camera.provider|CamX|ExynosCamera|libexynoscamera|camera3|CameraProvider|SecCamera" | tail -n 60 | cut -c1-260
-echo "== dmesg fotocamera"; dmesg 2>/dev/null | grep -iE "\[@\]|is-|pablo|camera|sensor_|fimc|csis" | tail -n 60 | cut -c1-220
+echo "== dmesg fotocamera"; dmesg 2>/dev/null | grep -iE "\[@\]|pablo|camera|csis|is_sensor|is-dvfs" | tail -n 60 | cut -c1-220
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
 tail -c 15000000 $L > $F
