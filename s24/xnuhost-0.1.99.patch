@@ -1,5 +1,5 @@
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
-index 1e793c31..d5084952 100644
+index 1e793c31..865d535c 100644
 --- a/runtime/bridges/hw/host_device.rs
 +++ b/runtime/bridges/hw/host_device.rs
 @@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
@@ -24,7 +24,8 @@ index 1e793c31..d5084952 100644
 +    // ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos), hosted 0046/0115/malloc reclaim, the idle jobs off, and
 +    // idle-poll-us=200 (the fork's patch: IPI sent -> interrupt taken 0.8-1.7 ms -> 0.07-0.14 ms on this phone).
 +    // droidvm-gpu-clients=@apps: the apps' Metal stays off the Radeon plug-in (its .clients list has no @apps form).
-+    // takeover: false, as the other Exynos rows (the session the OneOS app chose still runs).
++    // takeover: false, as the other Exynos rows (the session the OneOS app chose still runs). No astc=0: without ASTC
++    // in the feature set mediaserverd asked launchd ~1450 times a second and launchd took 110-130% of a vCPU.
 +    HostDevice {
 +        name: "galaxy-s24-exynos",
 +        label: "Galaxy S24 / S24+ Exynos (SM-S921, SM-S926, s5e9945)",
@@ -39,7 +40,6 @@ index 1e793c31..d5084952 100644
 +            "height=1560",
 +            "scale=2",
 +            "hz=60",
-+            "astc=0",
 +            "ram-heap=1",
 +            "idle-poll-us=200",
 +            "cpu-ui-hold-ms=250",
