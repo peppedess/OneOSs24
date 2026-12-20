@@ -1,0 +1,21 @@
+diff --git a/runtime/ikernel-gpuhost/src/scanout_window.rs b/runtime/ikernel-gpuhost/src/scanout_window.rs
+index 6cf785a9..55882080 100644
+--- a/runtime/ikernel-gpuhost/src/scanout_window.rs
++++ b/runtime/ikernel-gpuhost/src/scanout_window.rs
+@@ -282,7 +282,15 @@ impl SlotAllocator for GrallocAllocator {
+             .filter(|_| desc.format == format && desc.width == width && desc.height == height)
+         else {
+             unsafe { release(ahb) };
+-            return Err(format!("incompatible scanout buffer format or geometry (format {:#x})", desc.format));
++            // Exynos (S24, Samsung gralloc): retried once as a CPU-readable linear buffer, which gralloc never
++            // compresses (no AFBC/SBWC) and lays out plainly; the error names what gralloc returned.
++            if modifier_override != Some(scanout::DRM_FORMAT_MOD_LINEAR) {
++                return self.alloc_slot(width, height, format, usage, Some(scanout::DRM_FORMAT_MOD_LINEAR));
++            }
++            return Err(format!(
++                "incompatible scanout buffer format or geometry (format {:#x}, asked {width}x{height} fmt {format:#x}; got {}x{} stride {} layers {} usage {:#x})",
++                desc.format, desc.width, desc.height, desc.stride, desc.layers, desc.usage
++            ));
+         };
+         Ok(BufferSlot { ahb, anwb, dmabuf, layout, in_use: false })
+     }
