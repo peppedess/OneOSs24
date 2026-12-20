@@ -36,6 +36,10 @@ echo "== fault e lock TLB (oneios-perf)"; grep -E "oneios-perf: 30 s:" $L | tail
 echo "== frame"; grep "frame: 10 s" $L | tail -n 12 | cut -c1-200
 echo "== CPU iOS"; grep "oneios-cpu: " $L | tail -n 12 | cut -c1-300
 echo "== host GPU"; grep -E "gpu: [0-9]+ s host" $L | tail -n 8 | cut -c1-300
+echo "== termiche (zone e cooling, per il sensore SoC sull'Exynos)"
+for z in /sys/class/thermal/thermal_zone*; do echo "${z##*/} $(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
+for c in /sys/class/thermal/cooling_device*; do echo "${c##*/} $(cat $c/type 2>/dev/null) $(cat $c/cur_state 2>/dev/null)/$(cat $c/max_state 2>/dev/null)"; done
+echo "== scanout ebusy"; grep -E "ikernel: scanout: [0-9]+ frames flipped" $L | tail -n 20 | cut -c1-200
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
 tail -c 15000000 $L > $F
