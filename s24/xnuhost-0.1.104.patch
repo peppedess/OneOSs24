@@ -1027,16 +1027,16 @@ index 7faa3676..d389ca96 100644
  
 diff --git a/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs b/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs
 new file mode 100644
-index 00000000..6db1cd9f
+index 00000000..5f98c201
 --- /dev/null
 +++ b/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,102 @@
 +//! Galaxy S24 Exynos (8 GB): proactive reclaim into zram while iOS runs.
 +//!
 +//! With One UI stopped nobody pages idle memory out (Android's app compaction lives in system_server), so the kernel
 +//! only reclaims at its watermarks, a few dozen MiB above empty, while iKernel's jetsam starts shedding at 12 %
 +//! available (870 MiB here): the 8 GiB zram stayed 97 % free and jetsam killed and relaunched widgets and posters in a
-+//! loop (2026-12-20). Below 25 % available this asks the root memory cgroup to reclaim, with swappiness raised so the
++//! loop (2026-12-20). Below 18 % available (until 22 %) this asks the root memory cgroup to reclaim, with swappiness raised so the
 +//! kernel takes idle anonymous memory (which zram compresses) rather than the page cache iOS reads its code from.
 +
 +use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1087,15 +1087,23 @@ index 00000000..6db1cd9f
 +        let mut writes = 0u32;
 +        let mut asked_mib = 0u64;
 +        let mut min_pct = 100u64;
++        let mut active = false;
 +        let mut last = Instant::now();
 +        while RUN.load(Ordering::SeqCst) {
 +            std::thread::sleep(Duration::from_millis(1500));
 +            let Some((total, avail, swap_free)) = meminfo() else { continue };
 +            let pct = avail * 100 / total;
 +            min_pct = min_pct.min(pct);
-+            // Below 25 %: 128 MiB a step, 256 below 18 %; never with less than 1 GiB of swap free.
-+            if pct < 25 && swap_free > 1 << 20 {
-+                let mib = if pct < 18 { 256 } else { 128 };
++            // From below 18 % up to 22 % (2026-12-20 14:25: a single 25 % line kept the session at 24-25 % and asked
++            // 12-15 times every 30 s even with the screen off, 20 MiB/s in and out of zram for nothing): 128 MiB a
++            // step, 256 below 14 %; never with less than 1 GiB of swap free.
++            if pct < 18 {
++                active = true;
++            } else if pct >= 22 {
++                active = false;
++            }
++            if active && swap_free > 1 << 20 {
++                let mib = if pct < 14 { 256 } else { 128 };
 +                let _ = std::fs::write(RECLAIM, format!("{mib}M"));
 +                writes += 1;
 +                asked_mib += mib;
