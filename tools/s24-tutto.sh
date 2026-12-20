@@ -30,9 +30,17 @@ echo "xnuhost: $X"; echo "mesa:    $M"
 # 2. xnuhost e gpuctl
 R=https://github.com/$FORK/releases/download/$X
 for f in xnuhost gpuctl SHA256SUMS; do curl -fsSL -o $f "$R/$f" || fail "download $f"; done
+curl -fsSL -o ikernel-gpuhost "$R/ikernel-gpuhost" 2>/dev/null || sed -i '/ikernel-gpuhost/d' SHA256SUMS
 sha256sum -c SHA256SUMS || fail "checksum di $X"
 su -c "cp $W/xnuhost /data/local/tmp/xnuhost-new && cp $W/gpuctl /data/local/tmp/gpuctl-new && \
 chmod 755 /data/local/tmp/xnuhost-new /data/local/tmp/gpuctl-new && sh /data/local/tmp/oneios-patch.sh" || fail "installazione di xnuhost"
+
+# 2b. ikernel-gpuhost del fork (iKernel: lo schermo sull Exynos), l originale salvato una volta in .orig
+G=$S/runtime/bin/ikernel-gpuhost
+if [ -s ikernel-gpuhost ]; then
+  su -c "[ -f $G.orig ] || cp -p $G $G.orig; cat $W/ikernel-gpuhost > $G && chmod 755 $G" || fail "installazione di ikernel-gpuhost"
+  echo "ikernel-gpuhost: del fork"
+fi
 
 # 3. gpuaddon
 curl -fsSL -o s24-addon-phone.sh "$RAW/tools/s24-addon-phone.sh" || fail "download s24-addon-phone.sh"
@@ -40,7 +48,7 @@ sh s24-addon-phone.sh "$M" || fail "installazione del gpuaddon $M"
 
 # 4. configurazione
 curl -fsSL -o extra.conf "$RAW/s24/xnuhost-extra.conf" || : > extra.conf
-su -c "sed -i -E '/^(gpu|ram-heap|boot-args-add|idle-poll-us|cpu-ui-hold-ms|cpu-fast-first|width|height|scale|hz)=/d' $C && \
+su -c "sed -i -E '/^(gpu|ram-heap|boot-args-add|idle-poll-us|cpu-ui-hold-ms|cpu-fast-first|width|height|scale|hz|hw-backend-display)=/d' $C && \
 grep -v '^#' $W/extra.conf | grep -v '^\$' >> $C; true" || fail "configurazione"
 echo "--- $C"; su -c "cat $C"
 echo "=== PRONTO: $X, $M (runtime $V) ==="

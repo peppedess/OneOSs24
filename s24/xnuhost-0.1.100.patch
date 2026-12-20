@@ -1,5 +1,5 @@
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
-index 23803f5f..1fa80c58 100644
+index 23803f5f..3dcdc506 100644
 --- a/runtime/bridges/hw/host_device.rs
 +++ b/runtime/bridges/hw/host_device.rs
 @@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
@@ -11,7 +11,7 @@ index 23803f5f..1fa80c58 100644
      // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
      // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
      // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
-@@ -841,6 +841,41 @@ static TABLE: [HostDevice; 21] = [
+@@ -841,6 +841,42 @@ static TABLE: [HostDevice; 21] = [
          env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
          takeover: false,
      },
@@ -43,6 +43,7 @@ index 23803f5f..1fa80c58 100644
 +            "ram-heap=1",
 +            "idle-poll-us=200",
 +            "cpu-ui-hold-ms=250",
++            "hw-backend-display=treble",
 +            "hw-backend-haptics=treble",
 +            "hw-backend-fallback=1",
 +            "boot-args-add=droidvm-gpu-clients=@apps oneios-fault-around=8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-cpufreq-classes=0x3c8 oneios-disable-jobs-add=com.apple.ReportCrash,com.apple.ReportCrash.Root,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.triald,com.apple.parsec-fbf",
