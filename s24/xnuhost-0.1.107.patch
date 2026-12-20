@@ -981,6 +981,44 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_HW_IP_NUM: u32 = 10;
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
+diff --git a/runtime/xnuhost/src/ikernel_host/camera_link.rs b/runtime/xnuhost/src/ikernel_host/camera_link.rs
+index 7529f2b1..cc2b46c9 100644
+--- a/runtime/xnuhost/src/ikernel_host/camera_link.rs
++++ b/runtime/xnuhost/src/ikernel_host/camera_link.rs
+@@ -1411,8 +1411,10 @@ fn close_helper(helper: &mut Option<HelperSession>) {
+ }
+ 
+ /// The models whose stills are YUV unless `ONEIOS_CAMERA_RAW` asks for RAW16: the S26 Ultra, and the Z Fold5, whose
+-/// HAL does not return from the rear camera's start with a RAW16 stream (#416).
+-const YUV_STILL_MODELS: [&str; 2] = ["SM-S948", "SM-F946"];
++/// HAL does not return from the rear camera's start with a RAW16 stream (#416), and the Galaxy S24 Exynos (SM-S921B),
++/// whose provider died at the first capture request with RAW16 4080x3060 beside a 1080p preview (2026-12-20 17:27,
++/// processCaptureRequest: binder status -32).
++const YUV_STILL_MODELS: [&str; 3] = ["SM-S948", "SM-F946", "SM-S921B"];
+ 
+ fn yuv_still_model(model: &str) -> bool {
+     YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
+@@ -2143,7 +2145,10 @@ fn stream_peer(
+         let err = notify.stream_err.load(Ordering::Acquire);
+         if err != 0 {
+             loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
+-            if err == libc::EPIPE {
++            // EIO/EBUSY too: on the S24 Exynos the provider died under the stream (DEAD_OBJECT) and the helper kept
++            // its dead binder, so every later open (front included) came back EBUSY. A new helper finds the provider
++            // init restarted.
++            if err == libc::EPIPE || err == libc::EIO || err == libc::EBUSY {
+                 recycle_helper = true;
+             }
+             break;
+@@ -2489,7 +2494,7 @@ mod tests {
+         assert!(raw_camera_allowed(None, false));
+         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
+         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+-        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
++        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B") && yuv_still_model("SM-S921B"));
+         assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
+         let mut hung = false;
+         note_raw_hang(false, &mut hung);
 diff --git a/runtime/xnuhost/src/ikernel_host/mod.rs b/runtime/xnuhost/src/ikernel_host/mod.rs
 index e6ef18fd..4e30a428 100644
 --- a/runtime/xnuhost/src/ikernel_host/mod.rs

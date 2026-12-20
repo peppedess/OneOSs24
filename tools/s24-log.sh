@@ -42,6 +42,16 @@ for c in /sys/class/thermal/cooling_device*; do echo "${c##*/} $(cat $c/type 2>/
 echo "== scanout ebusy"; grep -E "ikernel: scanout: [0-9]+ frames flipped" $L | tail -n 20 | cut -c1-200
 echo "== fotocamera (link, helper, HAL, pipeline)"
 grep -E "ikernel: camera:|xnuhost . camera:|oneios-camera: (hal|role|start|stream|err|warn|fail)|pipeline refused|cameracaptured|Camera.app" $L | grep -vE "video-mode-v1|photo-mode-v1|fps-range-v1|delivery \(an upper" | tail -n 80 | cut -c1-300
+echo "== crash dei servizi Android (tombstone delle ultime 3 ore, le righe chiave)"
+for t in $(ls -t /data/tombstones/tombstone_[0-9]* 2>/dev/null | grep -v "\.pb$" | head -n 6); do
+  [ -n "$(find $t -mmin -180 2>/dev/null)" ] || continue
+  echo "--- $t $(date -r $t +%H:%M:%S 2>/dev/null)"
+  grep -m1 -E "^Cmdline:" $t; grep -m1 -E "^pid: " $t; grep -m1 -E "^signal " $t; grep -m1 -E "^Abort message" $t
+  sed -n '/^backtrace:/,/^$/p' $t | head -n 30 | cut -c1-220
+done
+echo "== logcat crash"; logcat -b crash -d -t 120 2>/dev/null | cut -c1-260
+echo "== logcat fotocamera (le ultime righe del provider)"; logcat -b main,system -d 2>/dev/null | grep -iE "camera.provider|CamX|ExynosCamera|libexynoscamera|camera3|CameraProvider|SecCamera" | tail -n 60 | cut -c1-260
+echo "== dmesg fotocamera"; dmesg 2>/dev/null | grep -iE "\[@\]|is-|pablo|camera|sensor_|fimc|csis" | tail -n 60 | cut -c1-220
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
 tail -c 15000000 $L > $F
