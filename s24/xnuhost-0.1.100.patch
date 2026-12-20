@@ -980,8 +980,26 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_HW_IP_NUM: u32 = 10;
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
+diff --git a/runtime/xnuhost/src/ikernel_host/run.rs b/runtime/xnuhost/src/ikernel_host/run.rs
+index 16aa70a2..5b47de20 100644
+--- a/runtime/xnuhost/src/ikernel_host/run.rs
++++ b/runtime/xnuhost/src/ikernel_host/run.rs
+@@ -362,6 +362,13 @@ pub fn main(config: &Config) -> i32 {
+     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
+     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
+     configure_hw_backends(&config.hw);
++    // The host row's scanout pitch (S24 Exynos): read from its env list, no set_var (threads already run here).
++    if let Some(h) = config.host.as_ref() {
++        logi!("ikernel: host {}: env defaults {}", h.0.name, h.0.env.join(" "));
++        if let Some(v) = h.0.env.iter().find_map(|e| e.strip_prefix("ONEIOS_SCANOUT_PITCH=")) {
++            super::scanout_link::set_pitch_default(v.trim().parse().ok());
++        }
++    }
+     // 4. the panel
+     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+     let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-index 245432ce..4d0391f7 100644
+index 245432ce..416ae4a6 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 @@ -1083,11 +1083,15 @@ impl Connection {
@@ -1010,7 +1028,7 @@ index 245432ce..4d0391f7 100644
                              pkt.offset,
                              fourcc_text(fb.fourcc),
                              fb.modifier,
-@@ -2935,3 +2939,19 @@ mod tests {
+@@ -2935,3 +2939,30 @@ mod tests {
          rx.stop();
      }
  }
@@ -1022,13 +1040,24 @@ index 245432ce..4d0391f7 100644
 +        let v = std::fs::read_to_string("/data/config/s24-pitch")
 +            .ok()
 +            .and_then(|t| t.trim().parse::<u32>().ok())
-+            .or_else(|| std::env::var("ONEIOS_SCANOUT_PITCH").ok().and_then(|t| t.trim().parse::<u32>().ok()));
++            .or_else(|| std::env::var("ONEIOS_SCANOUT_PITCH").ok().and_then(|t| t.trim().parse::<u32>().ok()))
++            .or_else(|| match PITCH_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
++                0 => None,
++                v => Some(v),
++            });
 +        if let Some(v) = v {
 +            logi!("ikernel: scanout: KMS row pitch {v} bytes (S24 Exynos override)");
 +        }
 +        v
 +    });
 +    p.filter(|&v| v >= width.saturating_mul(4))
++}
++
++static PITCH_DEFAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// The host row's KMS row pitch for linear frames (bytes), used when neither the file nor the environment sets one.
++pub fn set_pitch_default(v: Option<u32>) {
++    PITCH_DEFAULT.store(v.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 +}
 diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
 index 5bf36ec3..a5fe489f 100644
