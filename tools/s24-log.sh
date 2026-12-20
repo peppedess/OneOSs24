@@ -40,6 +40,8 @@ echo "== termiche (zone e cooling, per il sensore SoC sull'Exynos)"
 for z in /sys/class/thermal/thermal_zone*; do echo "${z##*/} $(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
 for c in /sys/class/thermal/cooling_device*; do echo "${c##*/} $(cat $c/type 2>/dev/null) $(cat $c/cur_state 2>/dev/null)/$(cat $c/max_state 2>/dev/null)"; done
 echo "== scanout ebusy"; grep -E "ikernel: scanout: [0-9]+ frames flipped" $L | tail -n 20 | cut -c1-200
+echo "== fotocamera (link, helper, HAL, pipeline)"
+grep -E "ikernel: camera:|xnuhost . camera:|oneios-camera: (hal|role|start|stream|err|warn|fail)|pipeline refused|cameracaptured|Camera.app" $L | grep -vE "video-mode-v1|photo-mode-v1|fps-range-v1|delivery \(an upper" | tail -n 80 | cut -c1-300
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
 tail -c 15000000 $L > $F
