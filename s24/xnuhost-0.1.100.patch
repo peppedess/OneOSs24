@@ -1,5 +1,5 @@
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
-index 23803f5f..b5fcbe05 100644
+index 23803f5f..577dfb7c 100644
 --- a/runtime/bridges/hw/host_device.rs
 +++ b/runtime/bridges/hw/host_device.rs
 @@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
@@ -48,14 +48,14 @@ index 23803f5f..b5fcbe05 100644
 +            "hw-backend-fallback=1",
 +            "boot-args-add=droidvm-gpu-clients=@apps oneios-fault-around=8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-cpufreq-classes=0x3c8 oneios-disable-jobs-add=com.apple.ReportCrash,com.apple.ReportCrash.Root,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.triald,com.apple.parsec-fbf",
 +        ],
-+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_PITCH=4384"],
++        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
 +        takeover: false,
 +    },
  ];
  
  /// The table, in match order (the home device first).
 diff --git a/runtime/bridges/hw/test_hw_backend.rs b/runtime/bridges/hw/test_hw_backend.rs
-index ef09efe0..f439c584 100644
+index ef09efe0..c085316e 100644
 --- a/runtime/bridges/hw/test_hw_backend.rs
 +++ b/runtime/bridges/hw/test_hw_backend.rs
 @@ -103,6 +103,7 @@ fn host_device() {
@@ -70,7 +70,7 @@ index ef09efe0..f439c584 100644
                      || v.starts_with("ONEIOS_THERMAL_SKIN=")
                      || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
                      || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
-+                    || v.starts_with("ONEIOS_SCANOUT_PITCH=")
++                    || v.starts_with("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=")
                      || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                      || v.starts_with("ONEIOS_CPU_ALL_P=")
                      || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
@@ -981,10 +981,10 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
 diff --git a/runtime/xnuhost/src/ikernel_host/run.rs b/runtime/xnuhost/src/ikernel_host/run.rs
-index 16aa70a2..5b47de20 100644
+index 16aa70a2..7b2fb65b 100644
 --- a/runtime/xnuhost/src/ikernel_host/run.rs
 +++ b/runtime/xnuhost/src/ikernel_host/run.rs
-@@ -362,6 +362,13 @@ pub fn main(config: &Config) -> i32 {
+@@ -362,6 +362,16 @@ pub fn main(config: &Config) -> i32 {
      // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
      // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
      configure_hw_backends(&config.hw);
@@ -994,15 +994,18 @@ index 16aa70a2..5b47de20 100644
 +        if let Some(v) = h.0.env.iter().find_map(|e| e.strip_prefix("ONEIOS_SCANOUT_PITCH=")) {
 +            super::scanout_link::set_pitch_default(v.trim().parse().ok());
 +        }
++        if h.0.env.iter().any(|e| *e == "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1") {
++            super::scanout_link::set_fb_width_from_pitch(true);
++        }
 +    }
      // 4. the panel
      let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
      let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-index 245432ce..8dbf30be 100644
+index 245432ce..6d79de25 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-@@ -1083,23 +1083,28 @@ impl Connection {
+@@ -1083,23 +1083,41 @@ impl Connection {
                  if let Some(old) = self.buffers.remove(&pkt.buffer) {
                      self.retire_or_destroy(pkt.buffer, old, backend);
                  }
@@ -1010,9 +1013,23 @@ index 245432ce..8dbf30be 100644
 +                // reports (4352 for 1080): read at the reported one the frame came out sheared in bands. The pitch
 +                // KMS reads is /data/config/s24-pitch (bytes) if there, else ONEIOS_SCANOUT_PITCH (its host row).
 +                let stride = if pkt.modifier == 0 { scanout_pitch_override(pkt.width).unwrap_or(pkt.stride) } else { pkt.stride };
++                // Galaxy S24 Exynos (s24-dump, 2026-12-20): the Xclipse's frame is linear at gralloc's stride (4352 for
++                // 1080), but exynos-drm's DPP reads rows of the framebuffer's width x 4 bytes whatever its pitch: the
++                // frame came out sheared in ~17 bands. The framebuffer is made as wide as its pitch (1088) and the
++                // plane's source rectangle (1080, from the modeset) crops the 8 padding pixels.
++                let fb_width = if pkt.modifier == 0
++                    && PITCH_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
++                    && stride % 4 == 0
++                    && stride > pkt.width.saturating_mul(4)
++                {
++                    stride / 4
++                } else {
++                    pkt.width
++                };
                  match backend.import_buffer(
                      dmabuf.as_raw_fd(),
-                     pkt.width,
+-                    pkt.width,
++                    fb_width,
                      pkt.height,
 -                    pkt.stride,
 +                    stride,
@@ -1026,14 +1043,15 @@ index 245432ce..8dbf30be 100644
                          logi!(
                              "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
                              pkt.buffer,
-                             pkt.width,
+-                            pkt.width,
++                            fb_width,
                              pkt.height,
 -                            pkt.stride,
 +                            stride,
                              pkt.offset,
                              fourcc_text(fb.fourcc),
                              fb.modifier,
-@@ -2935,3 +2940,76 @@ mod tests {
+@@ -2935,3 +2953,84 @@ mod tests {
          rx.stop();
      }
  }
@@ -1109,6 +1127,14 @@ index 245432ce..8dbf30be 100644
 +            logi!("ikernel: scanout: s24 frame dump: {}", note.replace('\n', ", "));
 +        }
 +    });
++}
++
++static PITCH_WIDTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (S24 Exynos): linear frames get a framebuffer as wide as their
++/// pitch, cropped by the plane.
++pub fn set_fb_width_from_pitch(on: bool) {
++    PITCH_WIDTH.store(on, std::sync::atomic::Ordering::Relaxed);
 +}
 diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
 index 5bf36ec3..a5fe489f 100644
