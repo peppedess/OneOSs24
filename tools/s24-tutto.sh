@@ -50,7 +50,7 @@ sh s24-addon-phone.sh "$M" || fail "installazione del gpuaddon $M"
 
 # 4. configurazione
 curl -fsSL -o extra.conf "$RAW/s24/xnuhost-extra.conf" || : > extra.conf
-su -c "sed -i -E '/^(gpu|ram-heap|boot-args-add|idle-poll-us|cpu-ui-hold-ms|cpu-fast-first|width|height|scale|hz|hw-backend-display|astc)=/d' $C && \
+su -c "sed -i -E '/^(gpu|ram-heap|boot-args-add|idle-poll-us|cpu-ui-hold-ms|cpu-fast-first|width|height|scale|hz|hw-backend-display|hw-backend-thermal|astc)=/d' $C && \
 grep -v '^#' $W/extra.conf | grep -v '^\$' >> $C; true" || fail "configurazione"
 echo "--- $C"; su -c "cat $C"
 echo "=== PRONTO: $X, $M (runtime $V) ==="
