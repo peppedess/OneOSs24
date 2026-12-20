@@ -20,8 +20,8 @@ V=$(su -c "cat $S/runtime/runtime.json" | grep -m1 '"version"' | sed 's/.*"versi
 echo "runtime installato: $V"
 
 # i tag per prefisso (matching-refs: tutti, anche quando le release delle APK sono centinaia)
-tags() { curl -fsSL "$API/git/matching-refs/tags/$1" | grep -o "\"ref\": *\"refs/tags/[^\"]*\"" | sed 's|.*refs/tags/\([^"]*\)"$|\1|'; }
-X=$(tags "xnuhost-s24-$V-" | sort -t- -k4 -n | tail -n 1)
+tags() { curl -fsSL "$API/git/matching-refs/tags/$1?t=$(date +%s)" | grep -o "\"ref\": *\"refs/tags/[^\"]*\"" | sed 's|.*refs/tags/\([^"]*\)"$|\1|'; }
+X=${S24_X:-$(tags "xnuhost-s24-$V-" | sort -t- -k4 -n | tail -n 1)}
 [ -n "$X" ] || fail "per il runtime $V non c'è ancora una build xnuhost-s24: scrivi a Claude \"runtime $V\""
 M=$(tags "mesa-s24-$V-" | sort -t- -k4 -n | tail -n 1)
 [ -n "$M" ] || M=$(tags "mesa-s24-" | sort -t- -k3,3V -k4,4n | tail -n 1)

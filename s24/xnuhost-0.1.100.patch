@@ -981,7 +981,7 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-index 245432ce..992c7a20 100644
+index 245432ce..4d0391f7 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 @@ -1083,11 +1083,15 @@ impl Connection {
@@ -1001,6 +1001,15 @@ index 245432ce..992c7a20 100644
                      pkt.offset,
                      pkt.fourcc,
                      pkt.modifier,
+@@ -1099,7 +1103,7 @@ impl Connection {
+                             pkt.buffer,
+                             pkt.width,
+                             pkt.height,
+-                            pkt.stride,
++                            stride,
+                             pkt.offset,
+                             fourcc_text(fb.fourcc),
+                             fb.modifier,
 @@ -2935,3 +2939,19 @@ mod tests {
          rx.stop();
      }
