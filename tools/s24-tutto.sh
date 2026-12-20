@@ -35,10 +35,12 @@ sha256sum -c SHA256SUMS || fail "checksum di $X"
 su -c "cp $W/xnuhost /data/local/tmp/xnuhost-new && cp $W/gpuctl /data/local/tmp/gpuctl-new && \
 chmod 755 /data/local/tmp/xnuhost-new /data/local/tmp/gpuctl-new && sh /data/local/tmp/oneios-patch.sh" || fail "installazione di xnuhost"
 
-# 2b. ikernel-gpuhost del fork (iKernel: lo schermo sull Exynos), l originale salvato una volta in .orig
-G=$S/runtime/bin/ikernel-gpuhost
+# 2b. ikernel-gpuhost del fork (iKernel: lo schermo sull Exynos); l originale salvato una volta fuori dal runtime,
+# poi runtime.sha256/runtime.ids aggiornati (lo switch rifiuta un file del runtime cambiato)
+G=$S/runtime/bin/ikernel-gpuhost; O=/data/local/tmp/ikernel-gpuhost.orig
 if [ -s ikernel-gpuhost ]; then
-  su -c "[ -f $G.orig ] || cp -p $G $G.orig; cat $W/ikernel-gpuhost > $G && chmod 755 $G" || fail "installazione di ikernel-gpuhost"
+  curl -fsSL -o s24-restamp.sh "$RAW/tools/s24-restamp.sh" || fail "download s24-restamp.sh"
+  su -c "rm -f $G.orig; [ -f $O ] || cp -p $G $O; cat $W/ikernel-gpuhost > $G && sh $W/s24-restamp.sh bin/ikernel-gpuhost" || fail "installazione di ikernel-gpuhost"
   echo "ikernel-gpuhost: del fork"
 fi
 
