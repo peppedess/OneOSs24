@@ -50,8 +50,14 @@ A=/sdcard/Download/s24-altri-$T.txt
     echo "===== $f ($(stat -c %s "$f") byte, $(stat -c %y "$f" | cut -c1-19))"; tail -c 2000000 "$f"; echo
   done; } > $A 2>/dev/null
 [ -s $A ] || { rm -f $A; A=; }
-for f in $O $F $I $A; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
+# il frame grezzo di iKernel (con config/s24-dump): compresso, poi tolto dalla sessione
+G=; GT=
+if [ -f $S/s24-frame.raw ]; then
+  G=/sdcard/Download/s24-frame-$T.raw.gz; GT=/sdcard/Download/s24-frame-$T.txt
+  gzip -c $S/s24-frame.raw > $G && cp $S/s24-frame.txt $GT 2>/dev/null; rm -f $S/s24-frame.raw $S/s24-frame.txt
+fi
+for f in $O $F $I $A $G $GT; do [ -n "$f" ] || continue; chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
 # s24-dopo.sh: una copia anche nella cartella di Termux ($1), dell'utente di Termux, da caricare su GitHub
-if [ -n "$1" ]; then mkdir -p "$1"; for f in $O $F $I $A; do [ -n "$f" ] && cp $f "$1/"; done; chown -R $(stat -c %u:%g "$(dirname "$1")") "$1"; fi
+if [ -n "$1" ]; then mkdir -p "$1"; for f in $O $F $I $A $G $GT; do [ -n "$f" ] && cp $f "$1/"; done; chown -R $(stat -c %u:%g "$(dirname "$1")") "$1"; fi
 echo; grep -A3 "== conteggi" $O; grep -A3 "== processi che ripartono" $O | cut -c1-160
 echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F $I $A

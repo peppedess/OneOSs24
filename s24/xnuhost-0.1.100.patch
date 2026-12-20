@@ -999,10 +999,10 @@ index 16aa70a2..5b47de20 100644
      let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
      let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-index 245432ce..416ae4a6 100644
+index 245432ce..8dbf30be 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-@@ -1083,11 +1083,15 @@ impl Connection {
+@@ -1083,23 +1083,28 @@ impl Connection {
                  if let Some(old) = self.buffers.remove(&pkt.buffer) {
                      self.retire_or_destroy(pkt.buffer, old, backend);
                  }
@@ -1019,7 +1019,12 @@ index 245432ce..416ae4a6 100644
                      pkt.offset,
                      pkt.fourcc,
                      pkt.modifier,
-@@ -1099,7 +1103,7 @@ impl Connection {
+                 ) {
+                     Ok(fb) => {
+                         self.failed_buffers.remove(&pkt.buffer);
++                        frame_dump_arm(dmabuf.as_raw_fd(), pkt.width, pkt.height, pkt.stride);
+                         logi!(
+                             "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
                              pkt.buffer,
                              pkt.width,
                              pkt.height,
@@ -1028,7 +1033,7 @@ index 245432ce..416ae4a6 100644
                              pkt.offset,
                              fourcc_text(fb.fourcc),
                              fb.modifier,
-@@ -2935,3 +2939,30 @@ mod tests {
+@@ -2935,3 +2940,76 @@ mod tests {
          rx.stop();
      }
  }
@@ -1058,6 +1063,52 @@ index 245432ce..416ae4a6 100644
 +/// The host row's KMS row pitch for linear frames (bytes), used when neither the file nor the environment sets one.
 +pub fn set_pitch_default(v: Option<u32>) {
 +    PITCH_DEFAULT.store(v.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
++}
++
++/// S24 Exynos diagnosis (once a session, with /data/config/s24-dump present): 15 s after the first buffer is imported,
++/// its bytes as the GPU wrote them go to /data/session/s24-frame.raw (+ s24-frame.txt), for s24-log.sh to upload.
++fn frame_dump_arm(fd: RawFd, width: u32, height: u32, stride: u32) {
++    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if !std::path::Path::new("/data/config/s24-dump").exists() || ARMED.swap(true, std::sync::atomic::Ordering::Relaxed)
++    {
++        return;
++    }
++    // SAFETY: dup of a descriptor this thread holds; the copy is owned by the thread below.
++    let dup = unsafe { libc::dup(fd) };
++    if dup < 0 {
++        return;
++    }
++    let _ = std::thread::Builder::new().name("s24-dump".into()).spawn(move || {
++        std::thread::sleep(std::time::Duration::from_secs(15));
++        // SAFETY: lseek/mmap/ioctl/munmap/close on the descriptor this thread owns; the mapping is read only and
++        // released before the descriptor.
++        unsafe {
++            let size = libc::lseek(dup, 0, libc::SEEK_END);
++            libc::lseek(dup, 0, libc::SEEK_SET);
++            let mut note = format!("width {width}\nheight {height}\nstride {stride}\ndmabuf_size {size}\n");
++            if size > 0 {
++                let p = libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ, libc::MAP_SHARED, dup, 0);
++                if p == libc::MAP_FAILED {
++                    note.push_str(&format!("mmap failed: {}\n", std::io::Error::last_os_error()));
++                } else {
++                    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
++                    let mut flags: u64 = 1; // DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START
++                    libc::ioctl(dup, DMA_BUF_IOCTL_SYNC as _, &mut flags);
++                    let bytes = std::slice::from_raw_parts(p as *const u8, size as usize);
++                    match std::fs::write("/data/session/s24-frame.raw", bytes) {
++                        Ok(()) => note.push_str("written\n"),
++                        Err(e) => note.push_str(&format!("write failed: {e}\n")),
++                    }
++                    flags = 1 | 4; // DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END
++                    libc::ioctl(dup, DMA_BUF_IOCTL_SYNC as _, &mut flags);
++                    libc::munmap(p, size as usize);
++                }
++            }
++            libc::close(dup);
++            let _ = std::fs::write("/data/session/s24-frame.txt", &note);
++            logi!("ikernel: scanout: s24 frame dump: {}", note.replace('\n', ", "));
++        }
++    });
 +}
 diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
 index 5bf36ec3..a5fe489f 100644
