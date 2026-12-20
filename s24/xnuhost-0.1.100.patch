@@ -1,5 +1,5 @@
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
-index 23803f5f..821a7542 100644
+index 23803f5f..b5fcbe05 100644
 --- a/runtime/bridges/hw/host_device.rs
 +++ b/runtime/bridges/hw/host_device.rs
 @@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
@@ -48,14 +48,14 @@ index 23803f5f..821a7542 100644
 +            "hw-backend-fallback=1",
 +            "boot-args-add=droidvm-gpu-clients=@apps oneios-fault-around=8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-cpufreq-classes=0x3c8 oneios-disable-jobs-add=com.apple.ReportCrash,com.apple.ReportCrash.Root,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.triald,com.apple.parsec-fbf",
 +        ],
-+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_TIGHT_PITCH=1"],
++        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_PITCH=4384"],
 +        takeover: false,
 +    },
  ];
  
  /// The table, in match order (the home device first).
 diff --git a/runtime/bridges/hw/test_hw_backend.rs b/runtime/bridges/hw/test_hw_backend.rs
-index ef09efe0..d3cf2173 100644
+index ef09efe0..f439c584 100644
 --- a/runtime/bridges/hw/test_hw_backend.rs
 +++ b/runtime/bridges/hw/test_hw_backend.rs
 @@ -103,6 +103,7 @@ fn host_device() {
@@ -70,7 +70,7 @@ index ef09efe0..d3cf2173 100644
                      || v.starts_with("ONEIOS_THERMAL_SKIN=")
                      || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
                      || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
-+                    || v.starts_with("ONEIOS_SCANOUT_TIGHT_PITCH=")
++                    || v.starts_with("ONEIOS_SCANOUT_PITCH=")
                      || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                      || v.starts_with("ONEIOS_CPU_ALL_P=")
                      || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
@@ -981,24 +981,17 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-index 245432ce..c9293dfe 100644
+index 245432ce..992c7a20 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-@@ -1083,11 +1083,22 @@ impl Connection {
+@@ -1083,11 +1083,15 @@ impl Connection {
                  if let Some(old) = self.buffers.remove(&pkt.buffer) {
                      self.retire_or_destroy(pkt.buffer, old, backend);
                  }
-+                // Galaxy S24 Exynos (ONEIOS_SCANOUT_TIGHT_PITCH=1, its host row): the Xclipse writes a linear frame at
-+                // width x 4 bytes a row, while gralloc reports its 64-pixel-aligned stride (4352 for 1080): read at
-+                // the reported stride the frame came out sheared in 16 bands. The rows are given to KMS as written.
-+                let stride = if pkt.modifier == 0
-+                    && std::env::var_os("ONEIOS_SCANOUT_TIGHT_PITCH").is_some_and(|v| v == "1")
-+                    && pkt.stride > pkt.width.saturating_mul(4)
-+                {
-+                    pkt.width * 4
-+                } else {
-+                    pkt.stride
-+                };
++                // Galaxy S24 Exynos: the Xclipse writes the linear frame with a row pitch other than the stride gralloc
++                // reports (4352 for 1080): read at the reported one the frame came out sheared in bands. The pitch
++                // KMS reads is /data/config/s24-pitch (bytes) if there, else ONEIOS_SCANOUT_PITCH (its host row).
++                let stride = if pkt.modifier == 0 { scanout_pitch_override(pkt.width).unwrap_or(pkt.stride) } else { pkt.stride };
                  match backend.import_buffer(
                      dmabuf.as_raw_fd(),
                      pkt.width,
@@ -1008,6 +1001,26 @@ index 245432ce..c9293dfe 100644
                      pkt.offset,
                      pkt.fourcc,
                      pkt.modifier,
+@@ -2935,3 +2939,19 @@ mod tests {
+         rx.stop();
+     }
+ }
++
++/// The row pitch (bytes) to give KMS for a linear frame `width` wide, if one is set (S24 Exynos): read once.
++fn scanout_pitch_override(width: u32) -> Option<u32> {
++    static P: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    let p = *P.get_or_init(|| {
++        let v = std::fs::read_to_string("/data/config/s24-pitch")
++            .ok()
++            .and_then(|t| t.trim().parse::<u32>().ok())
++            .or_else(|| std::env::var("ONEIOS_SCANOUT_PITCH").ok().and_then(|t| t.trim().parse::<u32>().ok()));
++        if let Some(v) = v {
++            logi!("ikernel: scanout: KMS row pitch {v} bytes (S24 Exynos override)");
++        }
++        v
++    });
++    p.filter(|&v| v >= width.saturating_mul(4))
++}
 diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
 index 5bf36ec3..a5fe489f 100644
 --- a/runtime/xnuhost/src/session.rs

@@ -99,7 +99,7 @@ jobs:
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_GFX" || { echo "patch GFX assente"; exit 1; }
           case "$TAG" in v0.1.99|v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "galaxy-s24-exynos" || { echo "riga host S24 Exynos assente"; exit 1; };; esac
           case "$TAG" in v0.1.9[0-6]) ;; *)  strings out/xnuhost | grep -q "idle polling" || { echo "patch idle-poll assente"; exit 1; };; esac
-          case "$TAG" in v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "One UI's layers gone" && strings out/xnuhost | grep -q ONEIOS_SCANOUT_TIGHT_PITCH || { echo "patch Exynos assente"; exit 1; };; esac
+          case "$TAG" in v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "One UI's layers gone" && strings out/xnuhost | grep -q ONEIOS_SCANOUT_PITCH || { echo "patch Exynos assente"; exit 1; };; esac
           strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
           file out/xnuhost out/gpuctl out/ikernel-gpuhost
           (cd out && sha256sum xnuhost gpuctl ikernel-gpuhost > SHA256SUMS && cat SHA256SUMS)
