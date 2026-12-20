@@ -1,5 +1,5 @@
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
-index 23803f5f..577dfb7c 100644
+index 23803f5f..4498e5c3 100644
 --- a/runtime/bridges/hw/host_device.rs
 +++ b/runtime/bridges/hw/host_device.rs
 @@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
@@ -48,14 +48,14 @@ index 23803f5f..577dfb7c 100644
 +            "hw-backend-fallback=1",
 +            "boot-args-add=droidvm-gpu-clients=@apps oneios-fault-around=8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-cpufreq-classes=0x3c8 oneios-disable-jobs-add=com.apple.ReportCrash,com.apple.ReportCrash.Root,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.triald,com.apple.parsec-fbf",
 +        ],
-+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
++        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
 +        takeover: false,
 +    },
  ];
  
  /// The table, in match order (the home device first).
 diff --git a/runtime/bridges/hw/test_hw_backend.rs b/runtime/bridges/hw/test_hw_backend.rs
-index ef09efe0..c085316e 100644
+index ef09efe0..89760d16 100644
 --- a/runtime/bridges/hw/test_hw_backend.rs
 +++ b/runtime/bridges/hw/test_hw_backend.rs
 @@ -103,6 +103,7 @@ fn host_device() {
@@ -66,15 +66,16 @@ index ef09efe0..c085316e 100644
              );
              assert!(device_key || key.starts_with("hw-backend"), "{c}");
          }
-@@ -114,6 +115,7 @@ fn host_device() {
+@@ -114,6 +115,8 @@ fn host_device() {
                      || v.starts_with("ONEIOS_THERMAL_SKIN=")
                      || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
                      || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
 +                    || v.starts_with("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=")
++                    || v.starts_with("ONEIOS_PROACTIVE_RECLAIM=")
                      || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                      || v.starts_with("ONEIOS_CPU_ALL_P=")
                      || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
-@@ -177,7 +179,7 @@ fn host_device() {
+@@ -177,7 +180,7 @@ fn host_device() {
      assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
      assert_eq!(
          host_names(),
@@ -83,7 +84,7 @@ index ef09efe0..c085316e 100644
      );
      for (model, dev, soc, want) in [
          ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
-@@ -314,8 +316,10 @@ fn host_device() {
+@@ -314,8 +317,10 @@ fn host_device() {
              ]
              && s25p.takeover
      );
@@ -980,11 +981,23 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_HW_IP_NUM: u32 = 10;
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
+diff --git a/runtime/xnuhost/src/ikernel_host/mod.rs b/runtime/xnuhost/src/ikernel_host/mod.rs
+index 7c7cb007..35e5de2b 100644
+--- a/runtime/xnuhost/src/ikernel_host/mod.rs
++++ b/runtime/xnuhost/src/ikernel_host/mod.rs
+@@ -28,6 +28,7 @@ pub mod panel;
+ pub mod pen_link;
+ pub mod realtime;
+ pub mod run;
++mod s24_reclaim;
+ mod sapd;
+ pub mod scanout_link;
+ pub mod sensors;
 diff --git a/runtime/xnuhost/src/ikernel_host/run.rs b/runtime/xnuhost/src/ikernel_host/run.rs
-index 16aa70a2..7b2fb65b 100644
+index 16aa70a2..328c5900 100644
 --- a/runtime/xnuhost/src/ikernel_host/run.rs
 +++ b/runtime/xnuhost/src/ikernel_host/run.rs
-@@ -362,6 +362,16 @@ pub fn main(config: &Config) -> i32 {
+@@ -362,6 +362,19 @@ pub fn main(config: &Config) -> i32 {
      // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
      // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
      configure_hw_backends(&config.hw);
@@ -997,10 +1010,121 @@ index 16aa70a2..7b2fb65b 100644
 +        if h.0.env.iter().any(|e| *e == "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1") {
 +            super::scanout_link::set_fb_width_from_pitch(true);
 +        }
++        if h.0.env.iter().any(|e| *e == "ONEIOS_PROACTIVE_RECLAIM=1") {
++            super::s24_reclaim::start();
++        }
 +    }
      // 4. the panel
      let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
      let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
+@@ -501,6 +514,7 @@ pub fn main(config: &Config) -> i32 {
+         link.stop();
+     }
+     display::close();
++    super::s24_reclaim::stop();
+     code
+ }
+ 
+diff --git a/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs b/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs
+new file mode 100644
+index 00000000..6db1cd9f
+--- /dev/null
++++ b/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs
+@@ -0,0 +1,94 @@
++//! Galaxy S24 Exynos (8 GB): proactive reclaim into zram while iOS runs.
++//!
++//! With One UI stopped nobody pages idle memory out (Android's app compaction lives in system_server), so the kernel
++//! only reclaims at its watermarks, a few dozen MiB above empty, while iKernel's jetsam starts shedding at 12 %
++//! available (870 MiB here): the 8 GiB zram stayed 97 % free and jetsam killed and relaunched widgets and posters in a
++//! loop (2026-12-20). Below 25 % available this asks the root memory cgroup to reclaim, with swappiness raised so the
++//! kernel takes idle anonymous memory (which zram compresses) rather than the page cache iOS reads its code from.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::time::{Duration, Instant};
++use xh_core::logi;
++
++static RUN: AtomicBool = AtomicBool::new(false);
++static OLD_SWAPPINESS: AtomicU32 = AtomicU32::new(0);
++
++const SWAPPINESS: &str = "/proc/sys/vm/swappiness";
++const RECLAIM: &str = "/sys/fs/cgroup/memory.reclaim";
++
++fn meminfo() -> Option<(u64, u64, u64)> {
++    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
++    let mut total = 0;
++    let mut avail = 0;
++    let mut swap_free = 0;
++    for line in text.lines() {
++        let mut it = line.split_whitespace();
++        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
++        let v: u64 = v.parse().unwrap_or(0);
++        match k {
++            "MemTotal:" => total = v,
++            "MemAvailable:" => avail = v,
++            "SwapFree:" => swap_free = v,
++            _ => {}
++        }
++    }
++    (total > 0).then_some((total, avail, swap_free))
++}
++
++pub fn start() {
++    if RUN.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    if let Some(old) = std::fs::read_to_string(SWAPPINESS).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
++        OLD_SWAPPINESS.store(old, Ordering::SeqCst);
++        match std::fs::write(SWAPPINESS, "200") {
++            Ok(()) => logi!("ikernel: s24 reclaim: swappiness {old} -> 200 for the session"),
++            Err(e) => logi!("ikernel: s24 reclaim: swappiness stays {old} ({e})"),
++        }
++    }
++    if !std::path::Path::new(RECLAIM).exists() {
++        logi!("ikernel: s24 reclaim: no {RECLAIM}: off");
++        return;
++    }
++    let _ = std::thread::Builder::new().name("s24-reclaim".into()).spawn(|| {
++        let mut writes = 0u32;
++        let mut asked_mib = 0u64;
++        let mut min_pct = 100u64;
++        let mut last = Instant::now();
++        while RUN.load(Ordering::SeqCst) {
++            std::thread::sleep(Duration::from_millis(1500));
++            let Some((total, avail, swap_free)) = meminfo() else { continue };
++            let pct = avail * 100 / total;
++            min_pct = min_pct.min(pct);
++            // Below 25 %: 128 MiB a step, 256 below 18 %; never with less than 1 GiB of swap free.
++            if pct < 25 && swap_free > 1 << 20 {
++                let mib = if pct < 18 { 256 } else { 128 };
++                let _ = std::fs::write(RECLAIM, format!("{mib}M"));
++                writes += 1;
++                asked_mib += mib;
++            }
++            if last.elapsed() >= Duration::from_secs(30) {
++                logi!(
++                    "ikernel: s24 reclaim: 30 s: {writes} reclaims ({asked_mib} MiB asked), available now {} MiB ({pct} %), lowest {min_pct} %, swap free {} MiB",
++                    avail >> 10,
++                    swap_free >> 10
++                );
++                writes = 0;
++                asked_mib = 0;
++                min_pct = 100;
++                last = Instant::now();
++            }
++        }
++    });
++}
++
++pub fn stop() {
++    if !RUN.swap(false, Ordering::SeqCst) {
++        return;
++    }
++    let old = OLD_SWAPPINESS.load(Ordering::SeqCst);
++    if old > 0 {
++        let _ = std::fs::write(SWAPPINESS, old.to_string());
++        logi!("ikernel: s24 reclaim: swappiness back to {old}");
++    }
++}
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 index 245432ce..6d79de25 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs

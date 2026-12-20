@@ -50,6 +50,8 @@ A=/sdcard/Download/s24-altri-$T.txt
     echo "===== $f ($(stat -c %s "$f") byte, $(stat -c %y "$f" | cut -c1-19))"; tail -c 2000000 "$f"; echo
   done; } > $A 2>/dev/null
 [ -s $A ] || { rm -f $A; A=; }
+# s24 reclaim: se xnuhost non ha rimesso la swappiness (uscita brusca), la riporta a 100
+[ "$(cat /proc/sys/vm/swappiness 2>/dev/null)" = 200 ] && echo 100 > /proc/sys/vm/swappiness
 # il frame grezzo di iKernel (con config/s24-dump): compresso, poi tolto dalla sessione
 G=; GT=
 if [ -f $S/s24-frame.raw ]; then
