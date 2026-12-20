@@ -43,8 +43,15 @@ I=/sdcard/Download/s24-ios-$T.txt
 # il log di iOS ruota (ioslog.log.1 il pezzo prima, ioslog.prev.log la sessione prima): i pezzi in ordine, poi gli ultimi 12 MB
 { for f in $S/ioslog.log.1 $S/ioslog.log; do [ -r $f ] && cat $f; done; } | tail -c 12000000 > $I
 [ -s $I ] || { echo "(log di iOS vuoto: file in $S)"; ls -la $S/ | grep -i log; } >> $O
-for f in $O $F $I; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
+# gli altri log della sessione (iKernel, gpuhost, display, switch): gli ultimi 2 MB di ciascuno, in un file
+A=/sdcard/Download/s24-altri-$T.txt
+{ for f in $S/*.log $S/*.txt /data/local/tmp/oneios/logs/*.log; do
+    [ -f "$f" ] || continue; case "$f" in */xnuhost.log|*/ioslog*) continue;; esac
+    echo "===== $f ($(stat -c %s "$f") byte, $(stat -c %y "$f" | cut -c1-19))"; tail -c 2000000 "$f"; echo
+  done; } > $A 2>/dev/null
+[ -s $A ] || { rm -f $A; A=; }
+for f in $O $F $I $A; do chmod 644 $f; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null 2>&1; done
 # s24-dopo.sh: una copia anche nella cartella di Termux ($1), dell'utente di Termux, da caricare su GitHub
-if [ -n "$1" ]; then mkdir -p "$1"; for f in $O $F $I; do cp $f "$1/"; done; chown -R $(stat -c %u:%g "$(dirname "$1")") "$1"; fi
+if [ -n "$1" ]; then mkdir -p "$1"; for f in $O $F $I $A; do [ -n "$f" ] && cp $f "$1/"; done; chown -R $(stat -c %u:%g "$(dirname "$1")") "$1"; fi
 echo; grep -A3 "== conteggi" $O; grep -A3 "== processi che ripartono" $O | cut -c1-160
-echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F $I
+echo; echo "FILE da mandare (cartella Download):"; ls -la $O $F $I $A
