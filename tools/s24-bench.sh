@@ -25,7 +25,7 @@ grep " s24-bench$" SHA256SUMS | sha256sum -c - >/dev/null || fail "s24-bench sca
 for f in home appspam; do
   curl -fsSL -o $f.seq "https://raw.githubusercontent.com/akshaynexus/OneiOS/main/bench/$f.seq?t=$(date +%s)" || fail "manca bench/$f.seq"
 done
-su -c "pkill -f s24-bench.d/s24-bench 2>/dev/null; mkdir -p $B $S/logs && cp $W/s24-bench $W/home.seq $W/appspam.seq $B/ && chmod 755 $B/s24-bench && : > $S/logs/s24-bench.log && setsid nohup $B/s24-bench -n 5 -i 20 $B/home.seq $B/appspam.seq </dev/null >/dev/null 2>&1 &"
+su -c "pkill -x s24-bench 2>/dev/null; mkdir -p $B $S/logs && cp $W/s24-bench $W/home.seq $W/appspam.seq $B/ && chmod 755 $B/s24-bench && : > $S/logs/s24-bench.log && setsid nohup $B/s24-bench -n 5 -i 20 $B/home.seq $B/appspam.seq </dev/null >/dev/null 2>&1 &"
 sleep 2
 su -c "cat $S/logs/s24-bench.log"
 su -c "grep -q 'waiting: volume up' $S/logs/s24-bench.log" || fail "s24-bench non è partito"
