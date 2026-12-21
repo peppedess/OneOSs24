@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,24 +192,58 @@ static int open_input(const char *name, int key, int flags) {
     return -1;
 }
 
+// Every device with a volume up key is read at once: on the S24 the first one in /dev/input can be another
+// device that declares the key (the headset jack's, say), never pressed.
 static void wait_trigger(void) {
-    int fd = open_input(NULL, KEY_VOLUMEUP, O_RDONLY);
-    if (fd < 0) {
+    struct pollfd fds[64];
+    int n = 0;
+    for (int i = 0; i < 64 && n < 64; i++) {
+        char path[64], got[128] = "";
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        unsigned long keys[KEY_CNT / (8 * sizeof(long)) + 1];
+        memset(keys, 0, sizeof keys);
+        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+        if (!has_bit(keys, KEY_VOLUMEUP)) {
+            close(fd);
+            continue;
+        }
+        ioctl(fd, EVIOCGNAME(sizeof got - 1), got);
+        say("volume up on %s: \"%s\"", path, got);
+        fds[n].fd = fd;
+        fds[n].events = POLLIN;
+        n++;
+    }
+    if (n == 0) {
         say("no volume key device: starting in 60 s");
         sleep_ms(60000);
         return;
     }
     say("waiting: volume up three times within 3 s");
     double presses[3] = {0};
-    struct input_event e;
-    while (read(fd, &e, sizeof e) == (ssize_t)sizeof e) {
-        if (e.type != EV_KEY || e.code != KEY_VOLUMEUP || e.value != 1) continue;
-        presses[0] = presses[1];
-        presses[1] = presses[2];
-        presses[2] = mono();
-        if (presses[0] > 0 && presses[2] - presses[0] < 3.0) break;
+    for (;;) {
+        if (poll(fds, n, -1) < 0) {
+            if (errno == EINTR) continue;
+            say("poll: %s", strerror(errno));
+            break;
+        }
+        int fired = 0;
+        for (int i = 0; i < n; i++) {
+            if (!(fds[i].revents & POLLIN)) continue;
+            struct input_event e;
+            while (read(fds[i].fd, &e, sizeof e) == (ssize_t)sizeof e) {
+                if (e.type != EV_KEY || e.code != KEY_VOLUMEUP || e.value != 1) continue;
+                presses[0] = presses[1];
+                presses[1] = presses[2];
+                presses[2] = mono();
+                say("volume up (%d)", i);
+                if (presses[0] > 0 && presses[2] - presses[0] < 3.0) fired = 1;
+            }
+        }
+        if (fired) break;
     }
-    close(fd);
+    for (int i = 0; i < n; i++) close(fds[i].fd);
     say("trigger");
 }
 
