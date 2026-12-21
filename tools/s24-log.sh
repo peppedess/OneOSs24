@@ -40,6 +40,13 @@ echo "== termiche (zone e cooling, per il sensore SoC sull'Exynos)"
 for z in /sys/class/thermal/thermal_zone*; do echo "${z##*/} $(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
 for c in /sys/class/thermal/cooling_device*; do echo "${c##*/} $(cat $c/type 2>/dev/null) $(cat $c/cur_state 2>/dev/null)/$(cat $c/max_state 2>/dev/null)"; done
 echo "== scanout ebusy"; grep -E "ikernel: scanout: [0-9]+ frames flipped" $L | tail -n 20 | cut -c1-200
+echo "== benchmark (s24-bench: fasi, e scanout/termiche nella stessa finestra)"
+BL=/data/local/tmp/oneios/logs/s24-bench.log
+if [ -s $BL ]; then
+  cat $BL | tail -n 40
+  t0=$(grep -m1 "phase idle start" $BL | sed 's/^\[ *\([0-9]*\)\..*/\1/'); t1=$(grep "s24-bench done" $BL | tail -n 1 | sed 's/^\[ *\([0-9]*\)\..*/\1/')
+  [ -n "$t0" ] && awk -v a=$((t0 - 20)) -v b=$((${t1:-$t0} + 30)) '{t=$2; sub(/\].*/,"",t); if (t+0 >= a && t+0 <= b && /ikernel: scanout: [0-9]+ frames|thermal: |cpu: [0-9]+ s:|jetsam|s24 reclaim/ && !/sample-ms/) print}' $L | cut -c1-220
+else echo "nessun benchmark"; fi
 echo "== fotocamera (link, helper, HAL, pipeline)"
 grep -E "ikernel: camera:|xnuhost . camera:|oneios-camera: (hal|role|start|stream|err|warn|fail)|pipeline refused|cameracaptured|Camera.app" $L | grep -vE "video-mode-v1|photo-mode-v1|fps-range-v1|delivery \(an upper" | tail -n 80 | cut -c1-300
 echo "== crash dei servizi Android (tombstone delle ultime 3 ore, le righe chiave)"
