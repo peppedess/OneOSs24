@@ -113,7 +113,7 @@ jobs:
           "$S" -o out/gpuctl "$B/gpuctl"
           "$S" -o out/ikernel-gpuhost oneios/runtime/ikernel-gpuhost/target/aarch64-linux-android/release/ikernel-gpuhost
           "$S" -o out/oneios-camera oneios/runtime/target/android-dynamic/aarch64-linux-android/release/oneios-camera
-          strings out/oneios-camera | grep -q "a gyroscope at rest (libIRTA)" || { echo "patch giroscopio assente"; exit 1; }
+          strings out/oneios-camera | grep -q "runs in its own process for the session" || { echo "patch giroscopio assente"; exit 1; }
           strings out/ikernel-gpuhost | grep -q ", asked " || { echo "patch gpuhost assente"; exit 1; }
           strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }

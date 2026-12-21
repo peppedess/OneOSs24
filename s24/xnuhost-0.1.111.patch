@@ -1,5 +1,5 @@
 diff --git a/runtime/bridges/camera/README.md b/runtime/bridges/camera/README.md
-index 1c0993b1..d84da80f 100644
+index 1c0993b1..4ac89b1f 100644
 --- a/runtime/bridges/camera/README.md
 +++ b/runtime/bridges/camera/README.md
 @@ -101,7 +101,7 @@ tests/host.sh               # the whole workspace; CI runs it
@@ -7,15 +7,15 @@ index 1c0993b1..d84da80f 100644
  | `helper.rs` -> `bin/oneios-camera.rs` -> `oneios-camera` | the helper process: xnuhost is static, Android's camera libraries are shared, so (like `oneios-audio`) a small dynamic executable opens the camera. It holds a camera only between START and STOP |
  | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
 -| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
-+| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs`, `backend_hal/aidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), the AIDL `ISensorManager/default` stand-in (no sensors, or, where the vendor ships `libIRTA.so` as the Galaxy S24 Exynos does, a gyroscope at rest whose `IEventQueue` accepts `enableSensor`: `aidl_sensor.rs`, as its AWB task aborts the provider without one), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
++| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs`, `backend_hal/aidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), the AIDL `ISensorManager/default` stand-in (no sensors, or, where the vendor ships `libIRTA.so` as the Galaxy S24 Exynos does, a gyroscope at rest whose `IEventQueue` accepts `enableSensor`, served by `oneios-camera --sensor-stand-in` for the whole session since the provider drops its queues when the service dies: `aidl_sensor.rs`, as its AWB task aborts the provider without one), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
  | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
  | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
  | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
 diff --git a/runtime/bridges/camera/backend_hal.rs b/runtime/bridges/camera/backend_hal.rs
-index 350ce5fc..7e2caaad 100644
+index 350ce5fc..7aba5337 100644
 --- a/runtime/bridges/camera/backend_hal.rs
 +++ b/runtime/bridges/camera/backend_hal.rs
-@@ -2061,6 +2061,8 @@ impl StartBackoff {
+@@ -2061,14 +2061,22 @@ impl StartBackoff {
      }
  }
  
@@ -24,7 +24,22 @@ index 350ce5fc..7e2caaad 100644
  pub(crate) mod hidl_sensor;
  
  #[cfg(target_os = "android")]
-@@ -3615,4 +3617,73 @@ pub(crate) mod tests {
+-pub use ffi::{restore_cameraserver, HalBackend};
++pub use ffi::{restore_cameraserver, sensor_stand_in_main, HalBackend};
+ 
+ #[cfg(not(target_os = "android"))]
+ pub fn restore_cameraserver() {}
+ 
++/// `oneios-camera --sensor-stand-in`: Android only.
++#[cfg(not(target_os = "android"))]
++pub fn sensor_stand_in_main(_watch: i32) -> i32 {
++    2
++}
++
+ #[cfg(target_os = "android")]
+ mod ffi;
+ 
+@@ -3615,4 +3623,73 @@ pub(crate) mod tests {
          assert_eq!(still_fps_range(&[]), None);
          assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
      }
@@ -235,7 +250,7 @@ index 00000000..f18dcb9a
 +    Duration::from_micros(us as u64)
 +}
 diff --git a/runtime/bridges/camera/backend_hal/ffi.rs b/runtime/bridges/camera/backend_hal/ffi.rs
-index edaf91e6..e6fa565d 100644
+index edaf91e6..8b28a919 100644
 --- a/runtime/bridges/camera/backend_hal/ffi.rs
 +++ b/runtime/bridges/camera/backend_hal/ffi.rs
 @@ -1145,11 +1145,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
@@ -563,17 +578,194 @@ index edaf91e6..e6fa565d 100644
  /// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
  /// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
  /// `ICameraProvider`) is immediately recognized as dead.
-@@ -1284,6 +1552,7 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1260,6 +1528,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
+     Ok(*BINDER_CLASSES.get_or_init(|| classes))
+ }
+ 
++/// Registers this process's `ISensorManager/default` stand-in (VINTF); the servicemanager's status, or -ENOMEM /
++/// -ENOSYS when no binder could be made or this Android lacks `AServiceManager_addService`.
++fn register_sensor_stand_in(vintf: MarkVintf) -> i32 {
++    SENSOR_VINTF.store(vintf as usize, Ordering::Relaxed);
++    let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") else {
++        return -libc::ENOSYS;
++    };
++    let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
++    // SAFETY: platform function by its C signature; the class and binder live for the process's life.
++    unsafe {
++        let add: AddService = std::mem::transmute(add);
++        let descriptor = CString::new(SENSOR_MANAGER).unwrap();
++        let class = AIBinder_Class_define(descriptor.as_ptr(), class_create, class_destroy, sensor_manager_transact);
++        let binder = if class.is_null() { null_mut() } else { AIBinder_new(class, null_mut()) };
++        if binder.is_null() {
++            return -libc::ENOMEM;
++        }
++        vintf(binder); // vendor camera provider requires VINTF stability
++        let status = add(binder, name.as_ptr());
++        if status == STATUS_OK {
++            SENSOR_STAND_IN.store(binder as usize, Ordering::Relaxed);
++        } else {
++            AIBinder_decStrong(binder);
++        }
++        status
++    }
++}
++
++/// `/proc/PID/stat`'s start time (field 22), to tell a process from a later one with its pid.
++fn process_start_time(pid: i32) -> Option<u64> {
++    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
++    // The name (field 2) is in parentheses and may hold spaces: count from the last ')'.
++    let rest = &stat[stat.rfind(')')? + 1..];
++    rest.split_whitespace().nth(19)?.parse().ok()
++}
++
++/// Starts the gyroscope's stand-in in a process of its own (`oneios-camera --sensor-stand-in XNUHOST_PID`) that lives
++/// for the whole session, and waits for it to register. The provider's `libsensorndkbridge` links to the service's
++/// death and drops every event queue with it, and `libIRTA` then destroys its gyroscope on a freed queue
++/// (`FORTIFY: pthread_mutex_lock called on a destroyed mutex`, 2026-12-21 17:07): so the service must not end with a
++/// recycled helper. false when it could not be started: the helper then serves it itself.
++fn sensor_process_started(check: CheckService) -> bool {
++    let Ok(exe) = std::fs::read_link("/proc/self/exe") else { return false };
++    let Ok(exe) = CString::new(exe.into_os_string().into_encoded_bytes()) else { return false };
++    // SAFETY: getppid(2) cannot fail; the helper's parent is xnuhost.
++    let watch = unsafe { libc::getppid() };
++    let Ok(watch_arg) = CString::new(watch.to_string()) else { return false };
++    let flag = c"--sensor-stand-in";
++    let argv = [exe.as_ptr(), flag.as_ptr(), watch_arg.as_ptr(), std::ptr::null()];
++    // SAFETY: fork(2), then only async-signal-safe calls in the children (setsid, fork, close, execv, _exit) on data
++    // prepared before the fork; the middle child is reaped here so the stand-in's parent becomes init.
++    let pid = unsafe { libc::fork() };
++    if pid < 0 {
++        return false;
++    }
++    if pid == 0 {
++        // SAFETY: as above.
++        unsafe {
++            libc::setsid();
++            if libc::fork() != 0 {
++                libc::_exit(0);
++            }
++            // Nothing of the helper's but stdin/stdout/stderr: above all not its socket to xnuhost, whose end is
++            // how xnuhost sees the helper go.
++            for fd in 3..1024 {
++                libc::close(fd);
++            }
++            libc::execv(exe.as_ptr(), argv.as_ptr());
++            libc::_exit(127);
++        }
++    }
++    let mut status = 0;
++    // SAFETY: the middle child forked above.
++    unsafe { libc::waitpid(pid, &mut status, 0) };
++    let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
++    for _ in 0..60 {
++        std::thread::sleep(Duration::from_millis(50));
++        let found = check(name.as_ptr());
++        if found.is_null() {
++            continue;
++        }
++        let alive = binder_is_alive(found);
++        // SAFETY: reference returned by AServiceManager_checkService.
++        unsafe { AIBinder_decStrong(found) };
++        if alive {
++            cam_log!(
++                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with a gyroscope at rest (libIRTA) runs in its own process for the session"
++            );
++            flush_stderr();
++            return true;
++        }
++    }
++    cam_log!("hal: the sensor stand-in's process did not register in 3 s: this helper serves it");
++    flush_stderr();
++    false
++}
++
++/// `oneios-camera --sensor-stand-in XNUHOST_PID`: serves `ISensorManager/default` (the gyroscope) until that xnuhost
++/// ends; the exit code.
++pub fn sensor_stand_in_main(watch: i32) -> i32 {
++    // SAFETY: plain signal(2) calls: a closed stderr or a hang-up must not end the session's sensor service.
++    unsafe {
++        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
++        libc::signal(libc::SIGHUP, libc::SIG_IGN);
++    }
++    let Some(started) = process_start_time(watch) else {
++        cam_log!("sensor stand-in: no process {watch} to serve");
++        return 1;
++    };
++    let vintf = crate::android::platform_symbol(c"AIBinder_markVintfStability");
++    let (Some(vintf), Ok(())) = (vintf, crate::android::binder_threads()) else {
++        cam_log!("sensor stand-in: this Android's libbinder_ndk lacks a platform symbol");
++        return 1;
++    };
++    // SAFETY: the platform function by its C signature.
++    let vintf: MarkVintf = unsafe { std::mem::transmute(vintf) };
++    let status = register_sensor_stand_in(vintf);
++    cam_log!(
++        "hal: sensor stand-in (pid {}): {SENSOR_MANAGER}/default with a gyroscope at rest (libIRTA) {} (status {status}) until xnuhost {watch} ends",
++        std::process::id(),
++        if status == STATUS_OK { "is registered" } else { "was refused" }
++    );
++    flush_stderr();
++    if status != STATUS_OK {
++        return 1;
++    }
++    while process_start_time(watch) == Some(started) {
++        std::thread::sleep(Duration::from_secs(1));
++    }
++    cam_log!("hal: sensor stand-in: xnuhost {watch} ended; the stand-in ends");
++    flush_stderr();
++    0
++}
++
+ /// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
+ /// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
+ /// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
+@@ -1275,7 +1677,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+             unsafe { AIBinder_decStrong(found) };
+         }
+         if alive {
+-            // One UI's sensor service is alive; check HIDL independently (it will also see a live service and skip).
++            // One UI's sensor service is alive, or, with zygote stopped, the stand-in process an earlier helper of
++            // this session started (`sensor_process_started`): cameraserver still goes for the session then.
++            if property(c"init.svc.zygote") != "running" {
++                stop_cameraserver_for_session();
++            }
++            // Check HIDL independently (it will also see a live service and skip).
+             super::hidl_sensor::stand_in_if_missing();
+             return;
+         }
+@@ -1284,31 +1691,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              flush_stderr();
          }
          stop_cameraserver_for_session();
-+        SENSOR_VINTF.store(vintf as usize, Ordering::Relaxed);
-         if let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") {
-             // SAFETY: platform function by its C signature; the class and binder live for the helper process's life.
-             let status = unsafe {
-@@ -1308,7 +1577,8 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
-                 status
-             };
+-        if let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") {
+-            // SAFETY: platform function by its C signature; the class and binder live for the helper process's life.
+-            let status = unsafe {
+-                let add: AddService = std::mem::transmute(add);
+-                let descriptor = CString::new(SENSOR_MANAGER).unwrap();
+-                let class =
+-                    AIBinder_Class_define(descriptor.as_ptr(), class_create, class_destroy, sensor_manager_transact);
+-                let binder = if class.is_null() { null_mut() } else { AIBinder_new(class, null_mut()) };
+-                if binder.is_null() {
+-                    cam_log!("hal: no {SENSOR_MANAGER}/default, and no stand-in could be made");
+-                    flush_stderr();
+-                    super::hidl_sensor::stand_in_if_missing();
+-                    return;
+-                }
+-                vintf(binder); // vendor camera provider requires VINTF stability
+-                let status = add(binder, name.as_ptr());
+-                if status == STATUS_OK {
+-                    SENSOR_STAND_IN.store(binder as usize, Ordering::Relaxed);
+-                } else {
+-                    AIBinder_decStrong(binder);
+-                }
+-                status
+-            };
++        if stand_in_has_gyroscope() && sensor_process_started(check) {
++            super::hidl_sensor::stand_in_if_missing();
++            return;
++        }
++        if crate::android::platform_symbol(c"AServiceManager_addService").is_some() {
++            let status = register_sensor_stand_in(vintf);
              cam_log!(
 -                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with no sensors {} (status {status})",
 +                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with {} {} (status {status})",
@@ -581,6 +773,31 @@ index edaf91e6..e6fa565d 100644
                  if status == STATUS_OK { "is registered" } else { "was refused" }
              );
              flush_stderr();
+diff --git a/runtime/bridges/camera/helper.rs b/runtime/bridges/camera/helper.rs
+index 97d4ce59..3e5be828 100644
+--- a/runtime/bridges/camera/helper.rs
++++ b/runtime/bridges/camera/helper.rs
+@@ -7,6 +7,9 @@
+ //! ```text
+ //!   oneios-camera FD [BACKEND]     FD: a SOCK_SEQPACKET to xnuhost (crate::msg)
+ //!                                  BACKEND: auto (default), ndk, hal, test; or $ONEIOS_CAMERA_BACKEND
++//!   oneios-camera --sensor-stand-in PID
++//!                                  the session's ISensorManager/default stand-in (a helper starts it where
++//!                                  libIRTA.so needs a gyroscope); it ends with xnuhost PID
+ //! ```
+ //!
+ //! It starts and ends with the session: it exits when its socket closes or on SIGTERM, and it dies with xnuhost
+@@ -92,6 +95,10 @@ fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
+ /// The helper's main: its exit code.
+ pub fn main() -> i32 {
+     let args: Vec<String> = std::env::args().collect();
++    // The session's sensor service (the gyroscope that libIRTA needs), started by a helper: backend_hal::ffi.
++    if args.get(1).map(String::as_str) == Some("--sensor-stand-in") {
++        return crate::backend_hal::sensor_stand_in_main(args.get(2).map_or(0, |pid| atoi(pid)));
++    }
+     if args.len() < 2 {
+         eprintln!("usage: oneios-camera FD [auto|ndk|hal|test]   (started by xnuhost; camctl tries it by hand)");
+         return 2;
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
 index d3ef49e9..586aacfe 100644
 --- a/runtime/bridges/hw/host_device.rs
@@ -916,7 +1133,7 @@ index d79f77d8..595fc4fc 100644
 +    }
  }
 diff --git a/runtime/xnuhost/src/display.rs b/runtime/xnuhost/src/display.rs
-index c2f02e1c..8186bbf8 100644
+index c2f02e1c..925f758b 100644
 --- a/runtime/xnuhost/src/display.rs
 +++ b/runtime/xnuhost/src/display.rs
 @@ -2630,6 +2630,74 @@ mod kms {
@@ -994,7 +1211,7 @@ index c2f02e1c..8186bbf8 100644
      pub fn reset_crtc_for_modeset(
          raw: RawFd,
          connector: u32,
-@@ -4027,6 +4095,20 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
+@@ -4027,6 +4095,22 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
          // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
          // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
          // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
@@ -1008,14 +1225,16 @@ index c2f02e1c..8186bbf8 100644
 +            let ownership =
 +                kms::exclusive_crtc_property(raw, *connector, crtc, &connectors[..res.count_connectors as usize]);
 +            match ownership.and_then(|cc| kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, cc)) {
-+                Ok(()) => logi!("display: Exynos: CRTC {crtc} and its planes off before the modeset (One UI's layers gone)"),
++                Ok(()) => {
++                    logi!("display: Exynos: CRTC {crtc} and its planes off before the modeset (One UI's layers gone)")
++                }
 +                Err(why) => loge!("display: Exynos: CRTC {crtc} not reset before the modeset: {why}"),
 +            }
 +        }
          match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
              Ok((mut ms_props, primary_plane, split_note)) => {
                  if let Some(ref note) = split_note {
-@@ -4114,6 +4196,13 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
+@@ -4114,6 +4198,13 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                          }
                      }
                  }
@@ -1029,7 +1248,7 @@ index c2f02e1c..8186bbf8 100644
                  match modeset_res {
                      Ok(()) => {
                          used_atomic_modeset = true;
-@@ -6347,7 +6436,10 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
+@@ -6347,7 +6438,10 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
          _heap: heap,
          listen,
          socket_path,
@@ -1042,7 +1261,7 @@ index c2f02e1c..8186bbf8 100644
          present_ahb: c.display_present_ahb,
          ack_send: c.display_ack_send,
 diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
-index 1445939f..b83d374a 100644
+index 1445939f..37c66870 100644
 --- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
 +++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
 @@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
@@ -1352,7 +1571,7 @@ index 1445939f..b83d374a 100644
                  probe.driver,
                  probe.version[0],
                  probe.version[1],
-@@ -707,7 +932,19 @@ impl Amdgpu {
+@@ -707,7 +932,23 @@ impl Amdgpu {
              query: le::u32(req, i + 12),
              arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
          };
@@ -1362,7 +1581,11 @@ index 1445939f..b83d374a 100644
 +            None => {
 +                let r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
 +                if r >= 0 && q.query == AMDGPU_INFO_READ_MMR_REG {
-+                    MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(q.arg, value.clone());
++                    MMR_CACHE
++                        .lock()
++                        .unwrap_or_else(|e| e.into_inner())
++                        .get_or_insert_with(HashMap::new)
++                        .insert(q.arg, value.clone());
 +                }
 +                r
 +            }
@@ -1373,7 +1596,7 @@ index 1445939f..b83d374a 100644
          if r < 0 && q.query == AMDGPU_INFO_MEMORY {
              let mut vg = InfoVramGtt::default();
              if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
-@@ -859,6 +1096,28 @@ impl Amdgpu {
+@@ -859,6 +1100,28 @@ impl Amdgpu {
                  r
              }
          };
@@ -1402,7 +1625,7 @@ index 1445939f..b83d374a 100644
          if let Err(e) = r {
              self.async_error(c);
              err!(
-@@ -885,8 +1144,10 @@ impl Amdgpu {
+@@ -885,8 +1148,10 @@ impl Amdgpu {
  
      fn cs_submit_now(&self, c: &mut Context, req: &[u8], len: usize) -> Result<(), Errno> {
          let (ctx_id, n, ring_idx) = (le::u32(req, CS_CTX_ID), le::u32(req, CS_NUM_CHUNKS), le::u32(req, CS_RING_IDX));
@@ -1414,7 +1637,7 @@ index 1445939f..b83d374a 100644
              Err(Errno(libc::EINVAL))
          };
          if n > CS_MAX_NUM_CHUNKS {
-@@ -963,6 +1224,31 @@ impl Amdgpu {
+@@ -963,6 +1228,31 @@ impl Amdgpu {
                          return bad(format!("user fence: no resource {res} or offset {offset} outside it"));
                      };
                      let at = p.base + (offset - p.offset);
@@ -1446,7 +1669,7 @@ index 1445939f..b83d374a 100644
                      if at > u32::MAX as u64 {
                          return bad(format!("user fence offset {at} over 32 bits"));
                      }
-@@ -1193,6 +1479,52 @@ impl Amdgpu {
+@@ -1193,6 +1483,52 @@ impl Amdgpu {
          Ok(Some(rsp))
      }
  
@@ -1499,7 +1722,7 @@ index 1445939f..b83d374a 100644
      fn query_fence(&self, c: &Context, req: &[u8]) -> Result<Option<Rsp>, Errno> {
          let mut rsp = self.rsp(c, req, QF_RSP_SIZE)?;
          let id = le::u32(req, QF_CTX_ID);
-@@ -1220,6 +1552,7 @@ impl Amdgpu {
+@@ -1220,6 +1556,7 @@ impl Amdgpu {
          };
          let mut w = WaitCs { handle: fence, timeout: deadline, ip_type: ip, ip_instance: inst, ring, ctx_id: id };
          let r = call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_WAIT_CS, &mut w);
@@ -1507,7 +1730,7 @@ index 1445939f..b83d374a 100644
          rsp.set_ret(neg(r));
          if r.is_ok() && w.handle == 0 {
              le::put_u32(&mut rsp.0, RSP, 1); // out.status 0: done
-@@ -1465,6 +1798,7 @@ impl Gpu3d for Amdgpu {
+@@ -1465,6 +1802,7 @@ impl Gpu3d for Amdgpu {
          st.ctx.insert(
              id,
              Context {
@@ -1515,7 +1738,7 @@ index 1445939f..b83d374a 100644
                  fd,
                  name,
                  shmem: None,
-@@ -1473,6 +1807,7 @@ impl Gpu3d for Amdgpu {
+@@ -1473,6 +1811,7 @@ impl Gpu3d for Amdgpu {
                  amd: HashSet::new(),
                  rings: vec![Ring::default(); self.probe.timelines as usize],
                  ram: HashMap::new(),
@@ -1523,7 +1746,7 @@ index 1445939f..b83d374a 100644
              },
          );
          Ok(())
-@@ -1622,6 +1957,9 @@ impl Gpu3d for Amdgpu {
+@@ -1622,6 +1961,9 @@ impl Gpu3d for Amdgpu {
          let mut guard = self.st();
          let st = &mut *guard;
          let Some(r) = st.res.remove(&res) else { return };
@@ -1611,7 +1834,7 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
 diff --git a/runtime/xnuhost/src/ikernel_host/camera_link.rs b/runtime/xnuhost/src/ikernel_host/camera_link.rs
-index 065bc581..8616616c 100644
+index 065bc581..587068ef 100644
 --- a/runtime/xnuhost/src/ikernel_host/camera_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/camera_link.rs
 @@ -1422,8 +1422,10 @@ fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
@@ -1627,7 +1850,43 @@ index 065bc581..8616616c 100644
  
  fn yuv_still_model(model: &str) -> bool {
      YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
-@@ -2220,7 +2222,10 @@ fn stream_peer(
+@@ -1481,6 +1483,18 @@ fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
+ /// acknowledged mode is used anyway, and no frame at all recycles the helper.
+ const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
+ 
++/// The models whose provider takes longer than [`FIRST_FRAME_WAIT`] to its first preview buffer, and how long they
++/// get before the helper is recycled: the Galaxy S24 Exynos (SM-S921B) loads its AWB/RTA libraries (libIRTA and the
++/// gyroscope) on the first requests and returned buffer errors for frames 3 to 6 within the 1.5 s (2026-12-21 17:07);
++/// a recycle there restarts the cold start from nothing.
++const SLOW_FIRST_FRAME_MODELS: [(&str, Duration); 1] = [("SM-S921B", Duration::from_millis(5000))];
++
++fn first_frame_wait(model: Option<&str>) -> Duration {
++    model
++        .and_then(|model| SLOW_FIRST_FRAME_MODELS.iter().find(|(m, _)| model.starts_with(m)))
++        .map_or(FIRST_FRAME_WAIT, |&(_, wait)| wait)
++}
++
+ /// Whether the first preview frame may define the 16-byte header: an exact match with the
+ /// acknowledged mode, or any frame once the wait expired (the HAL may have negotiated a fallback).
+ fn header_mode_ready(expected: Option<(u32, u32, u32)>, frame: (u32, u32, u32), waited: Duration) -> bool {
+@@ -1707,6 +1721,7 @@ fn stream_peer(
+     let yuv_default = model.as_deref().is_some_and(yuv_still_model);
+     let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
+     let is_s26 = model.as_deref().is_some_and(|model| model.starts_with("SM-S948"));
++    let first_wait = first_frame_wait(model.as_deref());
+ 
+     let Some(mut session) = camera_session(helper, source) else { return };
+     // Drain any immediately-queued extended control packets (e.g. OP_SELECT_ROLE for Ultrawide/Telephoto or initial
+@@ -1881,7 +1896,7 @@ fn stream_peer(
+                 );
+             } else {
+                 loge!("ikernel: camera: role {} acknowledged the start but sent no usable preview frame in {} ms; recycling helper (helper pid {})",
+-                    role, FIRST_FRAME_WAIT.as_millis(), session.camera.pid());
++                    role, first_wait.as_millis(), session.camera.pid());
+             }
+             let retry = note_raw_hang(started_raw, raw_setting.is_some(), &mut incoming.raw_hung);
+             close_helper(helper, source);
+@@ -2220,7 +2235,10 @@ fn stream_peer(
          let err = notify.stream_err.load(Ordering::Acquire);
          if err != 0 {
              loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
@@ -1639,7 +1898,16 @@ index 065bc581..8616616c 100644
                  recycle_helper = true;
              }
              break;
-@@ -2561,7 +2566,7 @@ mod tests {
+@@ -2231,7 +2249,7 @@ fn stream_peer(
+         {
+             stream_started = true;
+             header_wait = Some(Instant::now());
+-            header_deadline = Some(Instant::now() + FIRST_FRAME_WAIT);
++            header_deadline = Some(Instant::now() + first_wait);
+             let (aw, ah, afps) = session.camera.active_mode();
+             if pending_header_mode.is_some() {
+                 pending_header_mode = Some((aw, ah, afps));
+@@ -2561,10 +2579,13 @@ mod tests {
          assert!(raw_camera_allowed(None, false));
          assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
          assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
@@ -1648,6 +1916,12 @@ index 065bc581..8616616c 100644
          assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
          let mut hung = false;
          assert!(!yuv_still_model("SM-S911U1"));
++        assert_eq!(first_frame_wait(Some("SM-S921B")), Duration::from_millis(5000));
++        assert_eq!(first_frame_wait(Some("SM-S928B")), FIRST_FRAME_WAIT);
++        assert_eq!(first_frame_wait(None), FIRST_FRAME_WAIT);
+         assert!(!note_raw_hang(true, true, &mut hung), "forced RAW must stay enabled");
+         assert!(!note_raw_hang(false, false, &mut hung));
+         assert!(!hung, "a hang without RAW says nothing about RAW");
 diff --git a/runtime/xnuhost/src/ikernel_host/mod.rs b/runtime/xnuhost/src/ikernel_host/mod.rs
 index e6ef18fd..4e30a428 100644
 --- a/runtime/xnuhost/src/ikernel_host/mod.rs
@@ -1801,17 +2075,21 @@ index 00000000..5f98c201
 +    }
 +}
 diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-index af80b699..1ab7ac3c 100644
+index af80b699..9934e5ed 100644
 --- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
 +++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
-@@ -1098,23 +1098,41 @@ impl Connection {
+@@ -1098,23 +1098,45 @@ impl Connection {
                  if let Some(old) = self.buffers.remove(&pkt.buffer) {
                      self.retire_or_destroy(pkt.buffer, old, backend);
                  }
 +                // Galaxy S24 Exynos: the Xclipse writes the linear frame with a row pitch other than the stride gralloc
 +                // reports (4352 for 1080): read at the reported one the frame came out sheared in bands. The pitch
 +                // KMS reads is /data/config/s24-pitch (bytes) if there, else ONEIOS_SCANOUT_PITCH (its host row).
-+                let stride = if pkt.modifier == 0 { scanout_pitch_override(pkt.width).unwrap_or(pkt.stride) } else { pkt.stride };
++                let stride = if pkt.modifier == 0 {
++                    scanout_pitch_override(pkt.width).unwrap_or(pkt.stride)
++                } else {
++                    pkt.stride
++                };
 +                // Galaxy S24 Exynos (s24-dump, 2026-12-20): the Xclipse's frame is linear at gralloc's stride (4352 for
 +                // 1080), but exynos-drm's DPP reads rows of the framebuffer's width x 4 bytes whatever its pitch: the
 +                // frame came out sheared in ~17 bands. The framebuffer is made as wide as its pitch (1088) and the
@@ -1850,7 +2128,7 @@ index af80b699..1ab7ac3c 100644
                              pkt.offset,
                              fourcc_text(fb.fourcc),
                              fb.modifier,
-@@ -3099,3 +3117,84 @@ mod tests {
+@@ -3099,3 +3121,84 @@ mod tests {
          rx.stop();
      }
  }
@@ -1936,27 +2214,29 @@ index af80b699..1ab7ac3c 100644
 +    PITCH_WIDTH.store(on, std::sync::atomic::Ordering::Relaxed);
 +}
 diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
-index 5bf36ec3..a5fe489f 100644
+index 5bf36ec3..52b79095 100644
 --- a/runtime/xnuhost/src/session.rs
 +++ b/runtime/xnuhost/src/session.rs
-@@ -596,6 +596,10 @@ fn set_switches(config: &Config) {
+@@ -596,6 +596,13 @@ fn set_switches(config: &Config) {
      crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
      crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
      crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
 +    crate::cpu::set_idle_poll(config.idle_poll_us);
 +    if config.idle_poll_us != 0 {
-+        logi!("cpu: an idle vCPU polls up to {} us for an interrupt before it sleeps (idle-poll-us)", config.idle_poll_us);
++        logi!(
++            "cpu: an idle vCPU polls up to {} us for an interrupt before it sleeps (idle-poll-us)",
++            config.idle_poll_us
++        );
 +    }
      crate::frame_path::set_probe(config.frame_gap_probe);
  }
  
-@@ -1096,6 +1100,16 @@ fn end_session() -> i32 {
+@@ -1096,6 +1103,15 @@ fn end_session() -> i32 {
              v.stat.traps.get()
          );
      }
 +    if cpu::IDLE_POLL_MAX.load(Ordering::Relaxed) != 0 {
-+        let (hits, slept) =
-+            (cpu::IDLE_POLL_HITS.load(Ordering::Relaxed), cpu::IDLE_POLL_SLEPT.load(Ordering::Relaxed));
++        let (hits, slept) = (cpu::IDLE_POLL_HITS.load(Ordering::Relaxed), cpu::IDLE_POLL_SLEPT.load(Ordering::Relaxed));
 +        logi!(
 +            "cpu: idle polling: {} idles ended by an interrupt inside the poll, {} slept (windows now {:?} ticks)",
 +            hits,
