@@ -1,0 +1,1386 @@
+diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
+index d3ef49e9..586aacfe 100644
+--- a/runtime/bridges/hw/host_device.rs
++++ b/runtime/bridges/hw/host_device.rs
+@@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
+ //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
+ // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
+ // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
+-static TABLE: [HostDevice; 22] = [
++static TABLE: [HostDevice; 23] = [
+     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
+     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
+     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
+@@ -871,6 +871,42 @@ static TABLE: [HostDevice; 22] = [
+         env: NONE,
+         takeover: false,
+     },
++    // Galaxy S24 / S24+ Exynos (SM-S921, SM-S926; the B models only: a Snapdragon S24 is an
++    // SM-S921U/W/N/0 (e1q); Exynos 2400 / s5e9945, platform erd9945 [F] the fork
++    // peppedess/OneOSs24's SM-S921B, 2026-12-19). Xclipse 940 on amdgpu (sgpu 3.42.0, device 0x73a0, family 147): gpu=auto
++    // with the fork's radeonsi-xclipse Mesa in the gpuaddon (GPU composition verified: GATE preflight PASS). The guest
++    // frame 720x1560 @2x at 60 Hz and ram-heap=1 as the A56/A55 [F] (the self-test runs on the ram-heap dma-bufs). The
++    // rest is the S24 Ultra's CPU profile measured on this phone (frame interval p50 100 -> 17 ms): cpu-ui-hold-ms=250,
++    // ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos), hosted 0046/0115/malloc reclaim, the idle jobs off, and
++    // idle-poll-us=200 (the fork's patch: IPI sent -> interrupt taken 0.8-1.7 ms -> 0.07-0.14 ms on this phone).
++    // droidvm-gpu-clients=@apps: the apps' Metal stays off the Radeon plug-in (its .clients list has no @apps form).
++    // takeover: false, as the other Exynos rows (the session the OneOS app chose still runs). No astc=0: without ASTC
++    // in the feature set mediaserverd asked launchd ~1450 times a second and launchd took 110-130% of a vCPU.
++    HostDevice {
++        name: "galaxy-s24-exynos",
++        label: "Galaxy S24 / S24+ Exynos (SM-S921, SM-S926, s5e9945)",
++        models: &["SM-S921B", "SM-S926B"],
++        devices: &["e1s", "e2s"],
++        socs: &["s5e9945"],
++        platforms: &["s5e9945", "erd9945"],
++        config: &[
++            "gpu=auto",
++            "panel-fallback=1080x2340@120",
++            "width=720",
++            "height=1560",
++            "scale=2",
++            "hz=60",
++            "ram-heap=1",
++            "idle-poll-us=200",
++            "cpu-ui-hold-ms=250",
++            "hw-backend-display=treble",
++            "hw-backend-haptics=treble",
++            "hw-backend-fallback=1",
++            "boot-args-add=droidvm-gpu-clients=@apps oneios-fault-around=8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-cpufreq-classes=0x3c8 oneios-disable-jobs-add=com.apple.ReportCrash,com.apple.ReportCrash.Root,com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.biomed,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.triald,com.apple.parsec-fbf",
++        ],
++        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
++        takeover: false,
++    },
+ ];
+ 
+ /// The table, in match order (the home device first).
+@@ -1035,7 +1071,21 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
+     }) {
+         return Some((e, format!("ro.product.model={}", f.model)));
+     }
+-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
++    // The S24/S24+ Exynos defaults likewise need the model, its device and the SoC together: the S25 FE (SM-S731B,
++    // r13s) and the S24 FE (SM-S721B, r12s) are the same Exynos 2400 and must not fall back to this row.
++    if let Some(e) = TABLE.iter().find(|e| {
++        e.name == "galaxy-s24-exynos"
++            && e.models.iter().any(|m| f.model.starts_with(m))
++            && any_case(e.devices, &f.device)
++            && any_case(e.socs, &f.soc_model)
++    }) {
++        return Some((e, format!("ro.product.model={}", f.model)));
++    }
++    let candidates = || {
++        TABLE
++            .iter()
++            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
++    };
+     if !f.model.is_empty() {
+         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
+         let hw_agrees = |e: &&HostDevice| {
+@@ -1281,9 +1331,7 @@ mod tests {
+             ("", "r13s", "", ""),
+             ("", "", "erd9945", ""),
+             ("", "", "", "s5e9945"),
+-            // Other Exynos 2400 Galaxy phones
+-            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
+-            ("SM-S926B", "e2s", "erd9945", "s5e9945"),
++            // The S24 FE, another Exynos 2400 Galaxy phone
+             ("SM-S721B", "r12s", "erd9945", "s5e9945"),
+         ] {
+             assert!(
+@@ -1291,6 +1339,11 @@ mod tests {
+                 "unexpected match for {model}/{device}/{platform}/{soc}"
+             );
+         }
++        // The S24 and S24+ Exynos have their own row, never the S25 FE's.
++        for (model, device) in [("SM-S921B", "e1s"), ("SM-S926B", "e2s")] {
++            let got = host_match(&facts(model, device, "erd9945", "s5e9945")).map(|(r, _)| r.name);
++            assert_eq!(got, Some("galaxy-s24-exynos"), "{model}/{device}");
++        }
+         // SoC/machine/DT fallbacks alone must never pick galaxy-s25-fe.
+         let dt_only = HostFacts { compatible: "samsung,s5e9945,samsung,erd9945".to_owned(), ..Default::default() };
+         assert!(host_match(&dt_only).is_none());
+diff --git a/runtime/bridges/hw/test_hw_backend.rs b/runtime/bridges/hw/test_hw_backend.rs
+index 9a2f014d..d0f39a0b 100644
+--- a/runtime/bridges/hw/test_hw_backend.rs
++++ b/runtime/bridges/hw/test_hw_backend.rs
+@@ -111,6 +111,7 @@ fn host_device() {
+                     | "cell-iradio"
+                     | "ipsw-profile"
+                     | "touch-rim-mm"
++                    | "idle-poll-us"
+             );
+             assert!(device_key || key.starts_with("hw-backend"), "{c}");
+         }
+@@ -123,6 +124,8 @@ fn host_device() {
+                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
+                     || v.starts_with("ONEIOS_CAMERA_RAW=")
+                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
++                    || v.starts_with("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=")
++                    || v.starts_with("ONEIOS_PROACTIVE_RECLAIM=")
+                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
+                     || v.starts_with("ONEIOS_CPU_ALL_P=")
+                     || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
+@@ -186,7 +189,7 @@ fn host_device() {
+     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
+     assert_eq!(
+         host_names(),
+-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe"
++        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos"
+     );
+     for (model, dev, soc, want) in [
+         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
+@@ -330,8 +333,10 @@ fn host_device() {
+             ]
+             && s25p.takeover
+     );
+-    let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
++    let p = phone(&tmp, "s24", "SM-S921U", "e1q", "pineapple", "SM8650", "QTI");
+     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
++    let p = phone(&tmp, "s24x", "SM-S921B", "e1s", "erd9945", "s5e9945", "Samsung");
++    assert_eq!(detect(&p, &empty), ("galaxy-s24-exynos", "matched by ro.product.model=SM-S921B".to_owned()));
+     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
+     let (got, why) = detect(&p, &empty);
+     assert!(got == "galaxy-s25-ultra" && why.contains("ro.board.platform=SUN"));
+diff --git a/runtime/switches/src/lib.rs b/runtime/switches/src/lib.rs
+index e78ac88c..af23d7aa 100644
+--- a/runtime/switches/src/lib.rs
++++ b/runtime/switches/src/lib.rs
+@@ -1158,6 +1158,7 @@ pub const KEYS: &[Key] = &[
+     int("perf-log", 0, 86400),
+     int("spin-host", 0, 1000),
+     int("spin-task", 0, 1000),
++    int("idle-poll-us", 0, 2000),
+     int("touch-rim-mm", 0, 20),
+     Key { also: &["2"], ..flag("cpu-pin") },
+     flag("cpu-fast-first"),
+diff --git a/runtime/xnuhost/src/config.rs b/runtime/xnuhost/src/config.rs
+index 4f23734f..acd94f51 100644
+--- a/runtime/xnuhost/src/config.rs
++++ b/runtime/xnuhost/src/config.rs
+@@ -711,6 +711,7 @@ const GIVEN_KEYS: &[&str] = &[
+     "cpu-pin",
+     "cpu-fast-first",
+     "cpu-pin-core-ctl",
++    "idle-poll-us",
+     "wifi-cell-if-no-wifi",
+     "cell-iradio",
+     "native-cellular",
+@@ -1009,6 +1010,8 @@ pub struct Config {
+     /// task.rs: microseconds a vCPU (spin-host) and an iOS thread (spin-task) spin for the other side of a hand-off
+     /// before they sleep in a futex; None = task's defaults
+     pub spin_host: Option<u32>,
++    /// cpu.rs: idle-poll-us, the most an idle vCPU polls for an interrupt before it sleeps (0: never, the default)
++    pub idle_poll_us: u32,
+     pub spin_task: Option<u32>,
+     pub cpu_pin: CpuPin,
+     /// cpu-fast-first=0|1: order P vCPUs fastest host core first (None: ONEIOS_CPU_FAST_FIRST env decides).
+@@ -1511,6 +1514,7 @@ impl Config {
+             blk_late_flush: true,
+             perf_log: None,
+             spin_host: None,
++            idle_poll_us: 0,
+             spin_task: None,
+             cpu_pin: CpuPin::On,
+             cpu_fast_first: None,
+@@ -1806,6 +1810,7 @@ impl Config {
+             "blk-late-flush" => self.blk_late_flush = flag(value)?,
+             "perf-log" => self.perf_log = Some(number(value, 0, 86400)?),
+             "spin-host" => self.spin_host = Some(number(value, 0, 1000)?),
++            "idle-poll-us" => self.idle_poll_us = number(value, 0, 2000)?,
+             "spin-task" => self.spin_task = Some(number(value, 0, 1000)?),
+             "cpu-pin" => {
+                 self.cpu_pin = match value {
+@@ -2242,6 +2247,10 @@ impl Config {
+         take!(self, image, "blk-late-flush", blk_late_flush);
+         take!(self, image, "perf-log", perf_log);
+         take!(self, image, "spin-host", spin_host);
++        take!(self, image, "idle-poll-us", idle_poll_us);
++        if !self.given("idle-poll-us") && !image.given("idle-poll-us") && device.given("idle-poll-us") {
++            self.idle_poll_us = device.idle_poll_us;
++        }
+         take!(self, image, "gpu-level", gpu_level);
+         take!(self, image, "gpu-priority", gpu_priority);
+         take!(self, image, "spin-task", spin_task);
+@@ -3337,6 +3346,7 @@ fn device_key(key: &str) -> bool {
+             | "cell-iradio"
+             | "s26-cellular"
+             | "touch-rim-mm"
++            | "idle-poll-us"
+     ) || key.starts_with("hw-backend")
+ }
+ 
+diff --git a/runtime/xnuhost/src/cpu.rs b/runtime/xnuhost/src/cpu.rs
+index d79f77d8..595fc4fc 100644
+--- a/runtime/xnuhost/src/cpu.rs
++++ b/runtime/xnuhost/src/cpu.rs
+@@ -221,6 +221,8 @@ pub struct Vcpu {
+     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
+     pub kind: AtomicU8,
+     pub perf: Perf,
++    /// idle-poll-us: this vCPU's polling window in counter ticks ([`idle`]; 0 until its first idle).
++    pub idle_poll: AtomicU64,
+ }
+ 
+ impl Vcpu {
+@@ -259,6 +261,7 @@ impl Vcpu {
+             gap_wait_ns: AtomicU64::new(0),
+             kind: AtomicU8::new(0),
+             perf: Perf::new(),
++            idle_poll: AtomicU64::new(0),
+         }
+     }
+ 
+@@ -600,6 +603,37 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
+     v.own_uclamp_at.store(now_ticks, Relaxed);
+ }
+ 
++/// idle-poll-us (the S24 Exynos port, 2026-12-19): the most an idle vCPU's thread polls for an interrupt before it
++/// sleeps on its futex, in counter ticks (0: never, the old way). KVM's halt polling (halt_poll_ns) for the same
++/// reason: a Mach RPC is two wakes of an idle vCPU (docs/booter.md 2.6d), and on the Galaxy S24 (Exynos 2400) the
++/// guest's `oneios-perf: wake:` line measured IPI sent -> interrupt taken at 0.8-1.7 ms a wake (the futex wake of a
++/// thread whose core went into a deep idle state), with the vCPUs 30-70% idle. Each vCPU adapts its window like KVM:
++/// a wake inside the window or soon after it (within the most) grows it, a long sleep shrinks it, never below 1/16.
++pub static IDLE_POLL_MAX: AtomicU64 = AtomicU64::new(0);
++/// Counts for the stop report: idles that ended inside the poll, idles that slept.
++pub static IDLE_POLL_HITS: AtomicU64 = AtomicU64::new(0);
++pub static IDLE_POLL_SLEPT: AtomicU64 = AtomicU64::new(0);
++
++/// session: idle-poll-us (us) as counter ticks.
++pub fn set_idle_poll(us: u32) {
++    IDLE_POLL_MAX.store(u64::from(us) * counter_hz() / 1_000_000, Relaxed);
++}
++
++/// The next polling window after an idle: `hit` (the interrupt came while polling), else how long it slept
++/// (`slept`, ticks). Pure; unit-tested.
++pub fn next_idle_poll(window: u64, max: u64, hit: bool, slept: u64) -> u64 {
++    let floor = (max / 16).max(1);
++    if max == 0 {
++        0
++    } else if hit {
++        window.clamp(floor, max)
++    } else if slept <= max {
++        window.saturating_mul(2).clamp(floor, max)
++    } else {
++        (window / 2).clamp(floor, max)
++    }
++}
++
+ /// cpu-ui-hold-ms in counter ticks. The session sets this before starting vCPUs.
+ pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -1136,6 +1170,29 @@ mod machine {
+         if session::stopping() {
+             park_stopping(v);
+         }
++        // idle-poll-us: poll the interrupt word for this vCPU's window before sleeping (see IDLE_POLL_MAX); a due timer
++        // ends the poll early, the loop below delivers it.
++        let poll_max = IDLE_POLL_MAX.load(Relaxed);
++        let mut poll_hit = false;
++        let poll_began = counter();
++        if poll_max != 0 && v.cpu.irq_pending.load(Acquire) == 0 {
++            let mut window = v.idle_poll.load(Relaxed);
++            if window == 0 {
++                window = poll_max;
++            }
++            let end = poll_began + window.min(poll_max);
++            loop {
++                if v.cpu.irq_pending.load(Acquire) != 0 {
++                    poll_hit = true;
++                    break;
++                }
++                let now = counter();
++                if now >= end || (v.timer_armed.load(Acquire) && now >= v.timer_deadline.load(Relaxed)) {
++                    break;
++                }
++                core::hint::spin_loop();
++            }
++        }
+         while v.cpu.irq_pending.load(Acquire) == 0 {
+             if session::stopping() {
+                 park_stopping(v);
+@@ -1158,6 +1215,15 @@ mod machine {
+             }
+             futex(&v.cpu.irq_pending, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, 0, Some(&step));
+         }
++        if poll_max != 0 {
++            let window = match v.idle_poll.load(Relaxed) {
++                0 => poll_max,
++                w => w,
++            };
++            let slept = counter().saturating_sub(poll_began);
++            v.idle_poll.store(next_idle_poll(window, poll_max, poll_hit, slept), Relaxed);
++            (if poll_hit { &IDLE_POLL_HITS } else { &IDLE_POLL_SLEPT }).fetch_add(1, Relaxed);
++        }
+         v.idle.store(0, Release);
+         v.perf.count(crate::perf::Count::TicksIdle, counter() - began);
+     }
+@@ -2335,4 +2401,16 @@ int main(void)
+             assert_eq!(v.timer_host_at.load(Acquire), 0);
+         }
+     }
++
++    #[test]
++    fn idle_poll_window_grows_on_short_sleeps_and_shrinks_on_long_ones() {
++        use super::next_idle_poll;
++        let max = 4800; // 200 us at 24 MHz
++        assert_eq!(next_idle_poll(1200, 0, false, 10), 0);
++        assert_eq!(next_idle_poll(1200, max, true, 0), 1200);
++        assert_eq!(next_idle_poll(1200, max, false, 4000), 2400);
++        assert_eq!(next_idle_poll(4800, max, false, 100), 4800);
++        assert_eq!(next_idle_poll(4800, max, false, 10 * max), 2400);
++        assert_eq!(next_idle_poll(300, max, false, 10 * max), 300); // the floor, max / 16
++    }
+ }
+diff --git a/runtime/xnuhost/src/display.rs b/runtime/xnuhost/src/display.rs
+index c2f02e1c..8186bbf8 100644
+--- a/runtime/xnuhost/src/display.rs
++++ b/runtime/xnuhost/src/display.rs
+@@ -2630,6 +2630,74 @@ mod kms {
+         Ok(conn_crtc)
+     }
+ 
++    /// Exynos (Galaxy S24): lists every property of `plane` with its value (and the enum's names), then puts back to
++    /// "none"/0 those that say how the DPP reads the buffer (compression: SAJC/AFBC/SBWC, `comp_src`), which One UI's
++    /// composer may leave set for its own layers. Returns the line for the log.
++    pub fn exynos_plane_defaults(raw: RawFd, plane: u32) -> String {
++        let props = object_props(raw, plane, OBJECT_PLANE);
++        let mut out = String::new();
++        let mut set: Vec<(u32, u64)> = Vec::new();
++        for (id, val, name) in &props {
++            let mut gp = GetProperty { prop_id: *id, ..Default::default() };
++            let mut names: Vec<(u64, String)> = Vec::new();
++            if call(raw, GETPROPERTY, &mut gp) && gp.count_enum_blobs > 0 && gp.count_enum_blobs <= 64 {
++                let mut enums = vec![PropEnum::default(); gp.count_enum_blobs as usize];
++                let mut gp2 = GetProperty {
++                    prop_id: *id,
++                    enum_blob_ptr: enums.as_mut_ptr() as u64,
++                    count_enum_blobs: enums.len() as u32,
++                    ..Default::default()
++                };
++                if call(raw, GETPROPERTY, &mut gp2) {
++                    let n = (gp2.count_enum_blobs as usize).min(enums.len());
++                    names = enums[..n].iter().map(|e| (e.value, prop_name(&e.name).to_owned())).collect();
++                }
++            }
++            out.push_str(&format!(" {name}={val}"));
++            if !names.is_empty() {
++                let list: Vec<String> = names.iter().map(|(v, n)| format!("{v}:{n}")).collect();
++                out.push_str(&format!("[{}]", list.join(",")));
++            }
++            let lname = name.to_ascii_lowercase();
++            if ["comp", "sajc", "afbc", "sbwc"].iter().any(|k| lname.contains(k)) && *val != 0 {
++                let target = names
++                    .iter()
++                    .find(|(_, n)| {
++                        let n = n.to_ascii_lowercase();
++                        n == "none" || n == "off" || n == "disable" || n == "no" || n.ends_with("none")
++                    })
++                    .map(|(v, _)| prop_enum_value(gp.flags, *v).unwrap_or(*v))
++                    .unwrap_or(0);
++                if target != *val {
++                    set.push((*id, target));
++                    out.push_str(&format!("->{target}"));
++                }
++            }
++        }
++        if !set.is_empty() {
++            let mut objs = vec![plane];
++            let mut counts = vec![set.len() as u32];
++            let mut ids: Vec<u32> = set.iter().map(|(i, _)| *i).collect();
++            let mut vals: Vec<u64> = set.iter().map(|(_, v)| *v).collect();
++            let mut req = Atomic {
++                flags: 0,
++                count_objs: 1,
++                objs_ptr: objs.as_mut_ptr() as u64,
++                count_props_ptr: counts.as_mut_ptr() as u64,
++                props_ptr: ids.as_mut_ptr() as u64,
++                prop_values_ptr: vals.as_mut_ptr() as u64,
++                reserved: 0,
++                user_data: 0,
++            };
++            if call(raw, ATOMIC, &mut req) {
++                out.push_str(" (reset committed)");
++            } else {
++                out.push_str(&format!(" (reset refused: {})", std::io::Error::last_os_error()));
++            }
++        }
++        out
++    }
++
+     pub fn reset_crtc_for_modeset(
+         raw: RawFd,
+         connector: u32,
+@@ -4027,6 +4095,20 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
+         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
+         // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
+         // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
++        // Exynos (Galaxy S24, exynos-drm): One UI's composer leaves its layers on the CRTC's other planes when it
++        // stops, and the atomic modeset below only sets the primary plane: iOS's frame came out mixed with those old
++        // layers. The CRTC and every plane attached to it are turned off first, then the modeset turns it on again.
++        if c.engine == config::Engine::Ikernel
++            && c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s24-exynos")
++            && res.count_connectors as usize <= connectors.len()
++        {
++            let ownership =
++                kms::exclusive_crtc_property(raw, *connector, crtc, &connectors[..res.count_connectors as usize]);
++            match ownership.and_then(|cc| kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, cc)) {
++                Ok(()) => logi!("display: Exynos: CRTC {crtc} and its planes off before the modeset (One UI's layers gone)"),
++                Err(why) => loge!("display: Exynos: CRTC {crtc} not reset before the modeset: {why}"),
++            }
++        }
+         match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
+             Ok((mut ms_props, primary_plane, split_note)) => {
+                 if let Some(ref note) = split_note {
+@@ -4114,6 +4196,13 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
+                         }
+                     }
+                 }
++                if modeset_res.is_ok()
++                    && c.engine == config::Engine::Ikernel
++                    && c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s24-exynos")
++                {
++                    let line = kms::exynos_plane_defaults(raw, ms_props.left.plane);
++                    logi!("display: Exynos plane {}:{line}", ms_props.left.plane);
++                }
+                 match modeset_res {
+                     Ok(()) => {
+                         used_atomic_modeset = true;
+@@ -6347,7 +6436,10 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
+         _heap: heap,
+         listen,
+         socket_path,
+-        direct_enabled: c.display_direct,
++        // ram-heap: the RAM is several dma-bufs and xnuhost copies every frame (session/board.rs), so a helper must not
++        // be told it may copy them itself. A helper that reported PANEL_DIRECT before board.rs turned direct frames off
++        // waited for frames that never came: a black screen (the fork's S24 Exynos, 2026-12-19 17:03).
++        direct_enabled: c.display_direct && !c.ram_heap,
+         serial_post: c.display_post_serial,
+         present_ahb: c.display_present_ahb,
+         ack_send: c.display_ack_send,
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu.rs b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+index 1445939f..b83d374a 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+@@ -63,6 +63,87 @@ pub const DEFAULT_NODE: &str = "/dev/dri/renderD128";
+ /// The DRM driver names taken: "amdgpu" ([F] the A56 fork's docs/a56-guide.md: "amdgpu (v3.49.0) over
+ /// /dev/dri/renderD128"); "sgpu", Samsung's own name for its Xclipse driver in its kernel sources, is a guess.
+ pub const DRIVERS: [&str; 2] = ["amdgpu", "sgpu"];
++/// Whether the ram-heap user fence fallback was logged (once per process).
++static HEAP_USER_FENCE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// union drm_amdgpu_gem_create (amdgpu_drm.h): in { bo_size, alignment, domains, domain_flags }; out { handle } in
++/// the first word.
++#[repr(C)]
++#[derive(Default)]
++struct GemCreateArgs {
++    bo_size: u64,
++    alignment: u64,
++    domains: u64,
++    domain_flags: u64,
++}
++const DRM_IOCTL_AMDGPU_GEM_CREATE_UF: u32 = xh_core::ioctl::iowr(b'd', 0x40, std::mem::size_of::<GemCreateArgs>());
++/// union drm_amdgpu_gem_mmap: in { u32 handle, pad }; out { u64 addr_ptr } (the offset to mmap the DRM file at).
++const DRM_IOCTL_AMDGPU_GEM_MMAP_UF: u32 = xh_core::ioctl::iowr(b'd', 0x40 + 0x01, 8);
++const UF_PAGE: u64 = 4096;
++
++/// A user fence copied from the host's page (src, the kernel writes it) to the guest's (dst, its Mesa reads it).
++struct UfMirror {
++    ctx: u32,
++    ring: u32,
++    src: usize,
++    dst: usize,
++}
++
++/// Every context's user fences (ram-heap). The waiter thread (fences.rs) copies a context's when its ring fences
++/// retire, so they are kept here rather than in the state its lock guards.
++static USER_FENCES: Mutex<Vec<UfMirror>> = Mutex::new(Vec::new());
++
++/// Copies the user fences of guest context `ctx` to the guest (64-bit values, as the GPU writes them).
++pub(crate) fn mirror_user_fences(ctx: u32) {
++    let m = xh_core::thread::lock(&USER_FENCES);
++    for e in m.iter().filter(|e| e.ctx == ctx) {
++        // SAFETY: both are 8-byte aligned words of pages mapped by the context's HostFence, which removes its entries
++        // (under this lock) before it unmaps them.
++        unsafe { std::ptr::write_volatile(e.dst as *mut u64, std::ptr::read_volatile(e.src as *const u64)) };
++    }
++}
++
++/// A context's one-page GTT BO for its user fences (one 8-byte slot a ring), mapped here, and its mappings of the
++/// guest pages its Mesa reads them from.
++struct HostFence {
++    ctx: u32,
++    handle: u32,
++    map: usize,
++    /// the guest's pages mapped here, by (RAM chunk, offset of the page in it)
++    pages: HashMap<(u32, u64), usize>,
++}
++
++impl Drop for HostFence {
++    fn drop(&mut self) {
++        xh_core::thread::lock(&USER_FENCES).retain(|e| e.ctx != self.ctx);
++        // SAFETY: our own one-page mappings, unmapped once, after no entry names them.
++        unsafe {
++            libc::munmap(self.map as *mut libc::c_void, UF_PAGE as usize);
++            for &p in self.pages.values() {
++                libc::munmap(p as *mut libc::c_void, UF_PAGE as usize);
++            }
++        }
++    }
++}
++
++/// One shared page of `fd` at `offset`, read-write.
++fn map_page(fd: RawFd, offset: u64) -> Result<usize, String> {
++    // SAFETY: a new shared mapping at an address the kernel picks; nothing else is touched.
++    let p = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            UF_PAGE as usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            fd,
++            offset as libc::off_t,
++        )
++    };
++    if p == libc::MAP_FAILED {
++        return Err(format!("mmap: {}", std::io::Error::last_os_error()));
++    }
++    Ok(p as usize)
++}
+ /// The pool's first bytes that are never handed out (drm2kgsl's base guard: the same guest-visible layout).
+ use crate::gpu3d::{Pool, POOL_GUARD};
+ /// The most a QUERY_INFO may return (upstream's MAX_SIZE).
+@@ -173,6 +254,44 @@ fn prime_import(dev: &dyn Dev, fd: RawFd, dmabuf: RawFd) -> Result<u32, Errno> {
+     Ok(p.handle)
+ }
+ 
++/// The lines of the S24's GPU mapping log ([`Amdgpu::bo_va_op`]) so far, and the most of them.
++static VA_LOG: AtomicU32 = AtomicU32::new(0);
++const VA_LOG_MAX: u32 = 30000;
++
++/// AMDGPU_INFO_TIMESTAMP (amdgpu_drm.h)
++const INFO_TIMESTAMP: u32 = 0x05;
++/// AMDGPU_INFO_SENSOR (amdgpu_drm.h)
++const INFO_SENSOR: u32 = 0x1d;
++
++/// The guest's register reads (AMDGPU_INFO_READ_MMR_REG), by (offset, count, instance, flags): the first answer of each,
++/// read from the GPU once and then repeated.
++static MMR_CACHE: Mutex<Option<HashMap<[u32; 4], Vec<u8>>>> = Mutex::new(None);
++
++/// S24 (Exynos 2400, sgpu): the guest's queries that touch the GPU's registers from the CPU. If one lands while the
++/// kernel resets a hung GFX ring, with the GPU's power domain down, the read never completes on the bus (ITMON
++/// "G3D_P1 READ timeout"), the CPU takes an SError and Android panics (2026-12-18, `Kernel panic - not syncing:
++/// Asynchronous SError Interrupt`, xnuhost's thread on CPU7, target 0x2220A288). So these never reach the GPU from the
++/// guest: register reads after the first come from the cache, the timestamp is the CPU's clock in GPU ticks, and the
++/// sensors are refused. `None`: ask the GPU.
++fn guest_info_shield(q: &AmdgpuInfo, counter_khz: u32, value: &mut [u8]) -> Option<i32> {
++    match q.query {
++        AMDGPU_INFO_READ_MMR_REG => {
++            let cache = MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
++            let v = cache.as_ref()?.get(&q.arg)?;
++            let n = value.len().min(v.len());
++            value[..n].copy_from_slice(&v[..n]);
++            Some(0)
++        }
++        INFO_TIMESTAMP if value.len() >= 8 && counter_khz != 0 => {
++            let ticks = (xh_core::time::monotonic_ns() as u128 * counter_khz as u128 / 1_000_000) as u64;
++            value[..8].copy_from_slice(&ticks.to_le_bytes());
++            Some(0)
++        }
++        INFO_SENSOR => Some(-libc::EINVAL),
++        _ => None,
++    }
++}
++
+ fn neg(r: Result<(), Errno>) -> i32 {
+     r.err().map_or(0, |e| -e.0)
+ }
+@@ -183,6 +302,8 @@ fn neg(r: Result<(), Errno>) -> i32 {
+ pub struct Probe {
+     pub driver: String,
+     pub version: [i32; 3],
++    /// The DRM minor version the capset tells the guest ([`guest_drm_minor`]): the host's, or 49 on an older Xclipse.
++    pub guest_drm_minor: i32,
+     pub dev: InfoDevice,
+     /// (HW IP type, its ring count) of each IP with rings, in type order: the guest's virtio ring numbers (1 up)
+     /// follow this order (amdgpu_virtio_device.c virtio_ring_mapping).
+@@ -191,6 +312,8 @@ pub struct Probe {
+     pub capset: Vec<u8>,
+     pub gb_addr_config: u32,
+     pub gfx_ver: (u32, u32),
++    /// the GFX version the guest is told, when not the host's ([`guest_gfx`])
++    pub guest_gfx: Option<(u32, u32)>,
+     pub marketing: String,
+ }
+ 
+@@ -205,6 +328,76 @@ pub fn address32_hi(d: &InfoDevice) -> u32 {
+     }
+ }
+ 
++/// A number (e.g. "42") for the DRM minor version the capset tells the guest, whatever the host's; 0 or unset: the rule
++/// of [`guest_drm_minor`].
++pub const GUEST_DRM_MINOR_ENV: &str = "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR";
++/// The oldest amdgpu the guest's Mesa takes over virtio (userland/metal-amd patch 0007, ac_query_gpu_info).
++const GUEST_DRM_MINOR_MIN: i32 = 49;
++
++/// The DRM minor version the guest is told. The guest's Mesa refuses an amdgpu older than 3.49 over virtio
++/// (`amdgpu: DRM version is 3.42.0, but this driver is only compatible with 3.49.0 or later`, then "radeonsi: screen
++/// initialization failed"), and Samsung's sgpu says 3.42.0 on the Galaxy S24 (Exynos 2400, Xclipse 940; seen
++/// 2026-12-13) and the A55 (docs/a55.md). On an Xclipse (family 147) older than that the guest is told 3.49, so that
++/// radeonsi gets past the check; what 3.43-3.49 added and the host lacks then fails as the host's errno.
++/// [`GUEST_DRM_MINOR_ENV`] sets it outright.
++pub fn guest_drm_minor(d: &InfoDevice, version: [i32; 3]) -> i32 {
++    if let Some(n) = std::env::var(GUEST_DRM_MINOR_ENV).ok().and_then(|v| v.trim().parse::<i32>().ok()) {
++        if n > 0 {
++            return n;
++        }
++    }
++    if d.family == AMDGPU_FAMILY_XCLIPSE && version[0] == 3 && version[1] < GUEST_DRM_MINOR_MIN {
++        GUEST_DRM_MINOR_MIN
++    } else {
++        version[1]
++    }
++}
++
++pub const GUEST_GFX_ENV: &str = "ONEIOS_GPU_AMDGPU_GUEST_GFX";
++
++/// The GFX IP version the guest is told, when not the host's. Samsung's sgpu on the Galaxy S24 (Exynos 2400, Xclipse
++/// 940, RDNA3) says GFX 10.0 in AMDGPU_INFO_HW_IP_INFO (2026-12-17), and the guest's Mesa (0007) then takes the chip
++/// for a Rembrandt (GFX10_3): its shaders are compiled for the wrong ISA, and radeonsi's own lowering crashes on an
++/// argument GFX10_3 never declares (chronod, SIGSEGV at 0x14 in nir_builder_alu_instr_finish_and_insert). The A56's
++/// Xclipse 540, also RDNA3 and family 147, says 11.x. With GFX10_3 shaders the S24's GPU did not finish textured
++/// draws (fences retired after 6-60 s, 2026-12-18, once Mesa 0008 let them compile), so an Xclipse saying 10.x is
++/// told 11.0. [`GUEST_GFX_ENV`] sets it outright ("11.0") or keeps the host's ("host").
++pub fn guest_gfx(d: &InfoDevice, host: (u32, u32)) -> Option<(u32, u32)> {
++    // ... or the file <stage>/config/s24-gfx (no env var reaches xnuhost from xnuhost.conf)
++    let v = std::env::var(GUEST_GFX_ENV).ok().or_else(|| {
++        // the stage is /data inside xnuhost's own view (config.rs: separate_config_path)
++        ["/data/config/s24-gfx", "/data/local/tmp/oneios/config/s24-gfx"]
++            .iter()
++            .find_map(|p| std::fs::read_to_string(p).ok())
++    });
++    if let Some(v) = v {
++        let v = v.trim();
++        if v == "host" || v == "off" {
++            return None;
++        }
++        if let Some((a, b)) = v.split_once('.') {
++            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
++                return Some((a, b));
++            }
++        }
++    }
++    (d.family == AMDGPU_FAMILY_XCLIPSE && host.0 == 10).then_some((11, 0))
++}
++
++/// Rewrites a drm_amdgpu_info_hw_ip answer of the GFX or COMPUTE IP to the version the guest is told.
++pub fn tell_guest_gfx(value: &mut [u8], ip: u32, to: Option<(u32, u32)>) {
++    let Some((major, minor)) = to else { return };
++    if ip != AMDGPU_HW_IP_GFX && ip != AMDGPU_HW_IP_COMPUTE || value.len() < 8 {
++        return;
++    }
++    le::put_u32(value, 0, major);
++    le::put_u32(value, 4, minor);
++    // ip_discovery_version (major << 16 | minor << 8 | revision), when the kernel fills it
++    if value.len() >= 32 && le::u32(value, 28) != 0 {
++        le::put_u32(value, 28, (major << 16) | (minor << 8));
++    }
++}
++
+ /// Reads the node's figures (as virglrenderer's amdgpu_renderer_probe and amdgpu_renderer_create read them through
+ /// libdrm) and builds the DRM capset of K1.
+ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+@@ -285,7 +478,8 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+     }
+     // The header and the rest of u.amdgpu.
+     le::put_u32(&mut c, cap::VERSION_MAJOR, version[0] as u32);
+-    le::put_u32(&mut c, cap::VERSION_MINOR, version[1] as u32);
++    let guest_drm_minor = guest_drm_minor(&d, version);
++    le::put_u32(&mut c, cap::VERSION_MINOR, guest_drm_minor as u32);
+     le::put_u32(&mut c, cap::VERSION_PATCHLEVEL, version[2] as u32);
+     le::put_u32(&mut c, cap::CONTEXT_TYPE, cap::CONTEXT_AMDGPU);
+     le::put_u32(&mut c, cap::ADDRESS32_HI, address32_hi(&d));
+@@ -326,7 +520,20 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
+     if timelines == 0 {
+         return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
+     }
+-    Ok(Probe { driver, version, dev: d, rings, timelines, capset: c, gb_addr_config: gb[0], gfx_ver, marketing })
++    let guest_gfx = guest_gfx(&d, gfx_ver);
++    Ok(Probe {
++        driver,
++        version,
++        guest_drm_minor,
++        guest_gfx,
++        dev: d,
++        rings,
++        timelines,
++        capset: c,
++        gb_addr_config: gb[0],
++        gfx_ver,
++        marketing,
++    })
+ }
+ 
+ /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
+@@ -406,6 +613,8 @@ struct Ring {
+ }
+ 
+ struct Context {
++    /// the guest's context id (the device's, as fences.rs knows it)
++    id: u32,
+     fd: OwnedFd,
+     name: String,
+     /// the response shmem: its resource, offset in the pool and size
+@@ -416,6 +625,8 @@ struct Context {
+     rings: Vec<Ring>,
+     /// ram-heap: this context's imports of the RAM's dma-bufs, by chunk (each imported once, on first use)
+     ram: HashMap<u32, u32>,
++    /// ram-heap: the one-page BO the kernel writes this context's user fences into (cs_submit_now)
++    uf: Option<HostFence>,
+ }
+ 
+ #[derive(Default)]
+@@ -529,13 +740,27 @@ impl Amdgpu {
+             format!("guest pages in udmabufs of up to {} MiB and {} runs", chunk_bytes >> 20, chunk_runs)
+         };
+         let d = &probe.dev;
++        let mut told = if probe.guest_drm_minor != probe.version[1] {
++            format!(
++                "; the guest is told DRM 3.{} (the host's 3.{}: the guest's Mesa takes 3.49 and later)",
++                probe.guest_drm_minor, probe.version[1]
++            )
++        } else {
++            String::new()
++        };
++        if let Some((a, b)) = probe.guest_gfx {
++            told += &format!(
++                "; the guest is told GFX {a}.{b} (the host says {}.{}; an Xclipse is RDNA3)",
++                probe.gfx_ver.0, probe.gfx_ver.1
++            );
++        }
+         let rings: Vec<String> = probe.rings.iter().map(|(ip, n)| format!("{}x{n}", ip_name(*ip))).collect();
+         log(
+             1,
+             &format!(
+                 "gpu: amdgpu on {node}: {} {}.{}.{}, device 0x{:04x} rev 0x{:02x} ext_rev 0x{:02x} family {} gfx {}.{}, \
+                  GPU addresses 0x{:x}-0x{:x} (high 0x{:x}-0x{:x}), GB_ADDR_CONFIG 0x{:08x}, rings {} ({} virtio rings); \
+-                 pool {} MiB; {pages}",
++                 pool {} MiB; {pages}{told}",
+                 probe.driver,
+                 probe.version[0],
+                 probe.version[1],
+@@ -707,7 +932,19 @@ impl Amdgpu {
+             query: le::u32(req, i + 12),
+             arg: [le::u32(req, i + 16), le::u32(req, i + 20), le::u32(req, i + 24), le::u32(req, i + 28)],
+         };
+-        let mut r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
++        let mut r = match guest_info_shield(&q, self.probe.dev.gpu_counter_freq, &mut value) {
++            Some(r) => r,
++            None => {
++                let r = neg(call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_INFO, &mut q));
++                if r >= 0 && q.query == AMDGPU_INFO_READ_MMR_REG {
++                    MMR_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(q.arg, value.clone());
++                }
++                r
++            }
++        };
++        if r >= 0 && q.query == AMDGPU_INFO_HW_IP_INFO {
++            tell_guest_gfx(&mut value, q.arg[0], self.probe.guest_gfx);
++        }
+         if r < 0 && q.query == AMDGPU_INFO_MEMORY {
+             let mut vg = InfoVramGtt::default();
+             if info(&*self.dev, Self::fd(c), AMDGPU_INFO_VRAM_GTT, [0; 4], &mut vg).is_ok() {
+@@ -859,6 +1096,28 @@ impl Amdgpu {
+                 r
+             }
+         };
++        if VA_LOG.fetch_add(1, Ordering::Relaxed) < VA_LOG_MAX {
++            // S24: every GPU mapping the guest asks for, to set beside the kernel's page faults (dmesg "[gfxhub] page
++            // fault ... in page starting at address 0x0000800101c26000"): the address there is this VA without its
++            // top 16 bits.
++            let chunks = c.objects.get(&res).map_or(String::new(), |o| {
++                Self::va_pieces(o, offset, size, va)
++                    .iter()
++                    .map(|p| format!(" h{}+0x{:x}@0x{:x}/0x{:x}", p.handle, p.offset_in_bo, p.va_address, p.map_size))
++                    .collect()
++            });
++            (self.log)(
++                1,
++                &format!(
++                    "gpu: va {} op {op} res {res} off 0x{offset:x} size 0x{size:x} va 0x{:x}..0x{:x} flags 0x{flags:x} \
++                     -> {}{chunks}",
++                    c.name,
++                    va & 0xffff_ffff_ffff,
++                    (va + size) & 0xffff_ffff_ffff,
++                    neg(r)
++                ),
++            );
++        }
+         if let Err(e) = r {
+             self.async_error(c);
+             err!(
+@@ -885,8 +1144,10 @@ impl Amdgpu {
+ 
+     fn cs_submit_now(&self, c: &mut Context, req: &[u8], len: usize) -> Result<(), Errno> {
+         let (ctx_id, n, ring_idx) = (le::u32(req, CS_CTX_ID), le::u32(req, CS_NUM_CHUNKS), le::u32(req, CS_RING_IDX));
++        mirror_user_fences(c.id);
++        let cname = c.name.clone();
+         let bad = |why: String| {
+-            err!(self, "gpu: amdgpu: context {}: CS_SUBMIT refused: {why}", c.name);
++            err!(self, "gpu: amdgpu: context {}: CS_SUBMIT refused: {why}", cname);
+             Err(Errno(libc::EINVAL))
+         };
+         if n > CS_MAX_NUM_CHUNKS {
+@@ -963,6 +1224,31 @@ impl Amdgpu {
+                         return bad(format!("user fence: no resource {res} or offset {offset} outside it"));
+                     };
+                     let at = p.base + (offset - p.offset);
++                    if self.heap {
++                        // ram-heap: the guest's fence is in the RAM's shared import (4 MiB or more), and amdgpu's CS
++                        // takes a user fence only in a BO of exactly one page (amdgpu_cs_p1_user_fence: EINVAL for
++                        // any other size; every submission failed so on the Galaxy S24, 2026-12-13). So the kernel
++                        // writes it into a one-page BO of this context's, and the value is copied to the guest's
++                        // page whenever the ring's fences retire, the guest queries one, or it submits again.
++                        match self.heap_user_fence(c, ring_idx, p.handle, at) {
++                            Ok(f) => {
++                                fence = f;
++                                chunks.push(CsChunk { chunk_id: id, length_dw: 2, chunk_data: 0 });
++                            }
++                            Err(why) => {
++                                if !HEAP_USER_FENCE_SAID.swap(true, Ordering::Relaxed) {
++                                    (self.log)(
++                                        0,
++                                        &format!(
++                                            "gpu: amdgpu: ram-heap: no host page for the guest's user fences ({why}); \
++                                             they are left out of its submissions"
++                                        ),
++                                    );
++                                }
++                            }
++                        }
++                        continue;
++                    }
+                     if at > u32::MAX as u64 {
+                         return bad(format!("user fence offset {at} over 32 bits"));
+                     }
+@@ -1193,6 +1479,52 @@ impl Amdgpu {
+         Ok(Some(rsp))
+     }
+ 
++    /// ram-heap: the fence chunk for a user fence the guest put at `at` in its RAM import `handle`: a slot of the
++    /// context's one-page host BO (made on first use), copied to the guest's word by [`mirror_user_fences`].
++    fn heap_user_fence(&self, c: &mut Context, ring: u32, handle: u32, at: u64) -> Result<CsChunkFence, String> {
++        let chunk = c.ram.iter().find(|(_, h)| **h == handle).map(|(k, _)| *k).ok_or("not a RAM import")?;
++        let fd = *self.ram_chunks.get(chunk as usize).ok_or("no such RAM dma-buf")?;
++        let drm = c.fd.as_raw_fd();
++        if c.uf.is_none() {
++            let mut g = GemCreateArgs {
++                bo_size: UF_PAGE,
++                alignment: UF_PAGE,
++                domains: AMDGPU_GEM_DOMAIN_GTT as u64,
++                domain_flags: AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED,
++            };
++            call(&*self.dev, drm, DRM_IOCTL_AMDGPU_GEM_CREATE_UF, &mut g).map_err(|e| format!("GEM_CREATE: {e}"))?;
++            let bo = g.bo_size as u32; // out.handle
++            let mut m: u64 = bo as u64; // in.handle, then out.addr_ptr
++            call(&*self.dev, drm, DRM_IOCTL_AMDGPU_GEM_MMAP_UF, &mut m).map_err(|e| format!("GEM_MMAP: {e}"))?;
++            let map = map_page(drm, m)?;
++            c.uf = Some(HostFence { ctx: c.id, handle: bo, map, pages: HashMap::new() });
++            (self.log)(
++                1,
++                &format!(
++                    "gpu: amdgpu: context {}: ram-heap: its user fences go through a one-page host BO, copied to the \
++                     guest's page as its fences retire",
++                    c.name
++                ),
++            );
++        }
++        let uf = c.uf.as_mut().unwrap();
++        let page = at & !(UF_PAGE - 1);
++        let base = match uf.pages.get(&(chunk, page)) {
++            Some(&b) => b,
++            None => {
++                let b = map_page(fd, page)?;
++                uf.pages.insert((chunk, page), b);
++                b
++            }
++        };
++        let slot = (ring as u64 * 8) % UF_PAGE;
++        let (src, dst) = (uf.map + slot as usize, base + (at - page) as usize);
++        let mut m = xh_core::thread::lock(&USER_FENCES);
++        m.retain(|e| !(e.ctx == uf.ctx && e.ring == ring));
++        m.push(UfMirror { ctx: uf.ctx, ring, src, dst });
++        Ok(CsChunkFence { handle: uf.handle, offset: slot as u32 })
++    }
++
+     fn query_fence(&self, c: &Context, req: &[u8]) -> Result<Option<Rsp>, Errno> {
+         let mut rsp = self.rsp(c, req, QF_RSP_SIZE)?;
+         let id = le::u32(req, QF_CTX_ID);
+@@ -1220,6 +1552,7 @@ impl Amdgpu {
+         };
+         let mut w = WaitCs { handle: fence, timeout: deadline, ip_type: ip, ip_instance: inst, ring, ctx_id: id };
+         let r = call(&*self.dev, Self::fd(c), DRM_IOCTL_AMDGPU_WAIT_CS, &mut w);
++        mirror_user_fences(c.id);
+         rsp.set_ret(neg(r));
+         if r.is_ok() && w.handle == 0 {
+             le::put_u32(&mut rsp.0, RSP, 1); // out.status 0: done
+@@ -1465,6 +1798,7 @@ impl Gpu3d for Amdgpu {
+         st.ctx.insert(
+             id,
+             Context {
++                id,
+                 fd,
+                 name,
+                 shmem: None,
+@@ -1473,6 +1807,7 @@ impl Gpu3d for Amdgpu {
+                 amd: HashSet::new(),
+                 rings: vec![Ring::default(); self.probe.timelines as usize],
+                 ram: HashMap::new(),
++                uf: None,
+             },
+         );
+         Ok(())
+@@ -1622,6 +1957,9 @@ impl Gpu3d for Amdgpu {
+         let mut guard = self.st();
+         let st = &mut *guard;
+         let Some(r) = st.res.remove(&res) else { return };
++        if VA_LOG.fetch_add(1, Ordering::Relaxed) < VA_LOG_MAX {
++            (self.log)(1, &format!("gpu: va unref res {res}"));
++        }
+         for c in st.ctx.values_mut() {
+             if let Some(o) = c.objects.remove(&res) {
+                 self.close_obj(c.fd.as_raw_fd(), &o);
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs b/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs
+index 393e4da3..cc90ff62 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/fences.rs
+@@ -56,6 +56,8 @@ impl Shared {
+         f.retired.fetch_add(1, Ordering::Relaxed);
+         f.sum_us.fetch_add(took_us, Ordering::Relaxed);
+         f.max_us.fetch_max(took_us, Ordering::Relaxed);
++        // ram-heap: the guest's user fences are the host's pages until copied (gpu3d_amdgpu.rs)
++        super::mirror_user_fences(ctx);
+         let r = lock(&self.retire).clone();
+         if let Some(r) = r {
+             r(ctx, ring, fence);
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs b/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
+index d55d2a79..2bed7417 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/tests.rs
+@@ -516,9 +516,8 @@ fn heap_mode_imports_the_ram_dma_buf_once_per_context() {
+     let s = rig.stand.st().submissions[0].clone();
+     assert_eq!(s.bo_list.len(), 1, "one handle, named once");
+     assert_eq!(s.bo_list[0].bo_priority, 3);
+-    let f = s.fence.unwrap();
+-    assert_eq!(f.handle, s.bo_list[0].bo_handle);
+-    assert_eq!(f.offset, (502 * PAGE + 16) as u32, "the second run's offset in the RAM dma-buf");
++    assert!(s.fence.is_none(), "ram-heap: no user fence (amdgpu takes one only in a one-page BO)");
++    assert!(said("no host page for the guest's user fences"));
+     // A surface in two contexts: each imports the RAM once, and unref keeps the shared handle for the context.
+     let e = [Entry::new(RAM_PHYS + 400 * PAGE, PAGE as u32)];
+     g.create_blob(0, 7, gpu3d::BLOB_GUEST, gpu3d::BLOB_FLAG_GUEST_HANDLE, 0, PAGE, &e).unwrap();
+@@ -1379,3 +1378,35 @@ fn galaxy_a56_xclipse_540_probe_capset_memory_fallback_and_selftest() {
+     selftest::run(st, NODE, false, log_line).unwrap();
+     assert!(said("device 0x73a0"));
+ }
++
++#[test]
++fn ram_heap_user_fences_are_copied_to_the_guest_and_forgotten_with_their_context() {
++    let src = Box::new(0x1234_5678_9abc_u64);
++    let mut dst = Box::new(0u64);
++    let (s, d) = (&*src as *const u64 as usize, &mut *dst as *mut u64 as usize);
++    xh_core::thread::lock(&USER_FENCES).push(UfMirror { ctx: 900, ring: 1, src: s, dst: d });
++    mirror_user_fences(901);
++    assert_eq!(*dst, 0, "another context's fences are left alone");
++    mirror_user_fences(900);
++    assert_eq!(*dst, 0x1234_5678_9abc);
++    xh_core::thread::lock(&USER_FENCES).retain(|e| e.ctx != 900);
++    assert!(!xh_core::thread::lock(&USER_FENCES).iter().any(|e| e.ctx == 900));
++}
++
++#[test]
++fn an_xclipse_saying_gfx_10_is_told_gfx_11() {
++    let mut d = InfoDevice { family: AMDGPU_FAMILY_XCLIPSE, ..Default::default() };
++    assert_eq!(guest_gfx(&d, (10, 0)), Some((11, 0)));
++    assert_eq!(guest_gfx(&d, (11, 0)), None, "an Xclipse saying 11.x keeps it");
++    d.family = 0x92;
++    assert_eq!(guest_gfx(&d, (10, 3)), None, "a Rembrandt keeps its 10.3");
++    let mut v = vec![0u8; 32];
++    le::put_u32(&mut v, 0, 10);
++    le::put_u32(&mut v, 28, 10 << 16);
++    tell_guest_gfx(&mut v, AMDGPU_HW_IP_GFX, Some((11, 0)));
++    assert_eq!((le::u32(&v, 0), le::u32(&v, 4), le::u32(&v, 28)), (11, 0, 11 << 16));
++    let mut w = vec![0u8; 32];
++    le::put_u32(&mut w, 0, 10);
++    tell_guest_gfx(&mut w, 2, Some((11, 0)));
++    assert_eq!(le::u32(&w, 0), 10, "another IP (DMA) is left alone");
++}
+diff --git a/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs b/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs
+index 57a12d66..2b6461f1 100644
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/uapi.rs
+@@ -347,6 +347,7 @@ pub const AMDGPU_VM_PAGE_READABLE: u32 = 1 << 1;
+ pub const AMDGPU_VM_PAGE_EXECUTABLE: u32 = 1 << 3;
+ pub const AMDGPU_VM_PAGE_PRT: u32 = 1 << 4;
+ pub const AMDGPU_HW_IP_GFX: u32 = 0;
++pub const AMDGPU_HW_IP_COMPUTE: u32 = 1;
+ pub const AMDGPU_HW_IP_NUM: u32 = 10;
+ pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
+ pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
+diff --git a/runtime/xnuhost/src/ikernel_host/camera_link.rs b/runtime/xnuhost/src/ikernel_host/camera_link.rs
+index 065bc581..8616616c 100644
+--- a/runtime/xnuhost/src/ikernel_host/camera_link.rs
++++ b/runtime/xnuhost/src/ikernel_host/camera_link.rs
+@@ -1422,8 +1422,10 @@ fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
+ }
+ 
+ /// The models whose stills are YUV unless `ONEIOS_CAMERA_RAW` asks for RAW16: the S26 Ultra, and the Z Fold5, whose
+-/// HAL does not return from the rear camera's start with a RAW16 stream (#416).
+-const YUV_STILL_MODELS: [&str; 2] = ["SM-S948", "SM-F946"];
++/// HAL does not return from the rear camera's start with a RAW16 stream (#416), and the Galaxy S24 Exynos (SM-S921B),
++/// whose provider died at the first capture request with RAW16 4080x3060 beside a 1080p preview (2026-12-20 17:27,
++/// processCaptureRequest: binder status -32).
++const YUV_STILL_MODELS: [&str; 3] = ["SM-S948", "SM-F946", "SM-S921B"];
+ 
+ fn yuv_still_model(model: &str) -> bool {
+     YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
+@@ -2220,7 +2222,10 @@ fn stream_peer(
+         let err = notify.stream_err.load(Ordering::Acquire);
+         if err != 0 {
+             loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
+-            if err == libc::EPIPE {
++            // EIO/EBUSY too: on the S24 Exynos the provider died under the stream (DEAD_OBJECT) and the helper kept
++            // its dead binder, so every later open (front included) came back EBUSY. A new helper finds the provider
++            // init restarted.
++            if err == libc::EPIPE || err == libc::EIO || err == libc::EBUSY {
+                 recycle_helper = true;
+             }
+             break;
+@@ -2561,7 +2566,7 @@ mod tests {
+         assert!(raw_camera_allowed(None, false));
+         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
+         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+-        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
++        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B") && yuv_still_model("SM-S921B"));
+         assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
+         let mut hung = false;
+         assert!(!yuv_still_model("SM-S911U1"));
+diff --git a/runtime/xnuhost/src/ikernel_host/mod.rs b/runtime/xnuhost/src/ikernel_host/mod.rs
+index e6ef18fd..4e30a428 100644
+--- a/runtime/xnuhost/src/ikernel_host/mod.rs
++++ b/runtime/xnuhost/src/ikernel_host/mod.rs
+@@ -30,6 +30,7 @@ pub mod panel;
+ pub mod pen_link;
+ pub mod realtime;
+ pub mod run;
++mod s24_reclaim;
+ mod sapd;
+ pub mod scanout_link;
+ pub mod sensors;
+diff --git a/runtime/xnuhost/src/ikernel_host/run.rs b/runtime/xnuhost/src/ikernel_host/run.rs
+index 4b3e54db..321283b7 100644
+--- a/runtime/xnuhost/src/ikernel_host/run.rs
++++ b/runtime/xnuhost/src/ikernel_host/run.rs
+@@ -385,6 +385,19 @@ pub fn main(config: &Config) -> i32 {
+     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
+     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
+     configure_hw_backends(&config.hw);
++    // The host row's scanout pitch (S24 Exynos): read from its env list, no set_var (threads already run here).
++    if let Some(h) = config.host.as_ref() {
++        logi!("ikernel: host {}: env defaults {}", h.0.name, h.0.env.join(" "));
++        if let Some(v) = h.0.env.iter().find_map(|e| e.strip_prefix("ONEIOS_SCANOUT_PITCH=")) {
++            super::scanout_link::set_pitch_default(v.trim().parse().ok());
++        }
++        if h.0.env.iter().any(|e| *e == "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1") {
++            super::scanout_link::set_fb_width_from_pitch(true);
++        }
++        if h.0.env.iter().any(|e| *e == "ONEIOS_PROACTIVE_RECLAIM=1") {
++            super::s24_reclaim::start();
++        }
++    }
+     // 4. the panel
+     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+     let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
+@@ -524,6 +537,7 @@ pub fn main(config: &Config) -> i32 {
+         link.stop();
+     }
+     display::close();
++    super::s24_reclaim::stop();
+     code
+ }
+ 
+diff --git a/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs b/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs
+new file mode 100644
+index 00000000..5f98c201
+--- /dev/null
++++ b/runtime/xnuhost/src/ikernel_host/s24_reclaim.rs
+@@ -0,0 +1,102 @@
++//! Galaxy S24 Exynos (8 GB): proactive reclaim into zram while iOS runs.
++//!
++//! With One UI stopped nobody pages idle memory out (Android's app compaction lives in system_server), so the kernel
++//! only reclaims at its watermarks, a few dozen MiB above empty, while iKernel's jetsam starts shedding at 12 %
++//! available (870 MiB here): the 8 GiB zram stayed 97 % free and jetsam killed and relaunched widgets and posters in a
++//! loop (2026-12-20). Below 18 % available (until 22 %) this asks the root memory cgroup to reclaim, with swappiness raised so the
++//! kernel takes idle anonymous memory (which zram compresses) rather than the page cache iOS reads its code from.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::time::{Duration, Instant};
++use xh_core::logi;
++
++static RUN: AtomicBool = AtomicBool::new(false);
++static OLD_SWAPPINESS: AtomicU32 = AtomicU32::new(0);
++
++const SWAPPINESS: &str = "/proc/sys/vm/swappiness";
++const RECLAIM: &str = "/sys/fs/cgroup/memory.reclaim";
++
++fn meminfo() -> Option<(u64, u64, u64)> {
++    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
++    let mut total = 0;
++    let mut avail = 0;
++    let mut swap_free = 0;
++    for line in text.lines() {
++        let mut it = line.split_whitespace();
++        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
++        let v: u64 = v.parse().unwrap_or(0);
++        match k {
++            "MemTotal:" => total = v,
++            "MemAvailable:" => avail = v,
++            "SwapFree:" => swap_free = v,
++            _ => {}
++        }
++    }
++    (total > 0).then_some((total, avail, swap_free))
++}
++
++pub fn start() {
++    if RUN.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    if let Some(old) = std::fs::read_to_string(SWAPPINESS).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
++        OLD_SWAPPINESS.store(old, Ordering::SeqCst);
++        match std::fs::write(SWAPPINESS, "200") {
++            Ok(()) => logi!("ikernel: s24 reclaim: swappiness {old} -> 200 for the session"),
++            Err(e) => logi!("ikernel: s24 reclaim: swappiness stays {old} ({e})"),
++        }
++    }
++    if !std::path::Path::new(RECLAIM).exists() {
++        logi!("ikernel: s24 reclaim: no {RECLAIM}: off");
++        return;
++    }
++    let _ = std::thread::Builder::new().name("s24-reclaim".into()).spawn(|| {
++        let mut writes = 0u32;
++        let mut asked_mib = 0u64;
++        let mut min_pct = 100u64;
++        let mut active = false;
++        let mut last = Instant::now();
++        while RUN.load(Ordering::SeqCst) {
++            std::thread::sleep(Duration::from_millis(1500));
++            let Some((total, avail, swap_free)) = meminfo() else { continue };
++            let pct = avail * 100 / total;
++            min_pct = min_pct.min(pct);
++            // From below 18 % up to 22 % (2026-12-20 14:25: a single 25 % line kept the session at 24-25 % and asked
++            // 12-15 times every 30 s even with the screen off, 20 MiB/s in and out of zram for nothing): 128 MiB a
++            // step, 256 below 14 %; never with less than 1 GiB of swap free.
++            if pct < 18 {
++                active = true;
++            } else if pct >= 22 {
++                active = false;
++            }
++            if active && swap_free > 1 << 20 {
++                let mib = if pct < 14 { 256 } else { 128 };
++                let _ = std::fs::write(RECLAIM, format!("{mib}M"));
++                writes += 1;
++                asked_mib += mib;
++            }
++            if last.elapsed() >= Duration::from_secs(30) {
++                logi!(
++                    "ikernel: s24 reclaim: 30 s: {writes} reclaims ({asked_mib} MiB asked), available now {} MiB ({pct} %), lowest {min_pct} %, swap free {} MiB",
++                    avail >> 10,
++                    swap_free >> 10
++                );
++                writes = 0;
++                asked_mib = 0;
++                min_pct = 100;
++                last = Instant::now();
++            }
++        }
++    });
++}
++
++pub fn stop() {
++    if !RUN.swap(false, Ordering::SeqCst) {
++        return;
++    }
++    let old = OLD_SWAPPINESS.load(Ordering::SeqCst);
++    if old > 0 {
++        let _ = std::fs::write(SWAPPINESS, old.to_string());
++        logi!("ikernel: s24 reclaim: swappiness back to {old}");
++    }
++}
+diff --git a/runtime/xnuhost/src/ikernel_host/scanout_link.rs b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
+index af80b699..1ab7ac3c 100644
+--- a/runtime/xnuhost/src/ikernel_host/scanout_link.rs
++++ b/runtime/xnuhost/src/ikernel_host/scanout_link.rs
+@@ -1098,23 +1098,41 @@ impl Connection {
+                 if let Some(old) = self.buffers.remove(&pkt.buffer) {
+                     self.retire_or_destroy(pkt.buffer, old, backend);
+                 }
++                // Galaxy S24 Exynos: the Xclipse writes the linear frame with a row pitch other than the stride gralloc
++                // reports (4352 for 1080): read at the reported one the frame came out sheared in bands. The pitch
++                // KMS reads is /data/config/s24-pitch (bytes) if there, else ONEIOS_SCANOUT_PITCH (its host row).
++                let stride = if pkt.modifier == 0 { scanout_pitch_override(pkt.width).unwrap_or(pkt.stride) } else { pkt.stride };
++                // Galaxy S24 Exynos (s24-dump, 2026-12-20): the Xclipse's frame is linear at gralloc's stride (4352 for
++                // 1080), but exynos-drm's DPP reads rows of the framebuffer's width x 4 bytes whatever its pitch: the
++                // frame came out sheared in ~17 bands. The framebuffer is made as wide as its pitch (1088) and the
++                // plane's source rectangle (1080, from the modeset) crops the 8 padding pixels.
++                let fb_width = if pkt.modifier == 0
++                    && PITCH_WIDTH.load(std::sync::atomic::Ordering::Relaxed)
++                    && stride % 4 == 0
++                    && stride > pkt.width.saturating_mul(4)
++                {
++                    stride / 4
++                } else {
++                    pkt.width
++                };
+                 match backend.import_buffer(
+                     dmabuf.as_raw_fd(),
+-                    pkt.width,
++                    fb_width,
+                     pkt.height,
+-                    pkt.stride,
++                    stride,
+                     pkt.offset,
+                     pkt.fourcc,
+                     pkt.modifier,
+                 ) {
+                     Ok(fb) => {
+                         self.failed_buffers.remove(&pkt.buffer);
++                        frame_dump_arm(dmabuf.as_raw_fd(), pkt.width, pkt.height, pkt.stride);
+                         logi!(
+                             "ikernel: scanout: imported buffer {} ({}x{} stride {} offset {} fourcc {} modifier {:#018x}) -> fb {}",
+                             pkt.buffer,
+-                            pkt.width,
++                            fb_width,
+                             pkt.height,
+-                            pkt.stride,
++                            stride,
+                             pkt.offset,
+                             fourcc_text(fb.fourcc),
+                             fb.modifier,
+@@ -3099,3 +3117,84 @@ mod tests {
+         rx.stop();
+     }
+ }
++
++/// The row pitch (bytes) to give KMS for a linear frame `width` wide, if one is set (S24 Exynos): read once.
++fn scanout_pitch_override(width: u32) -> Option<u32> {
++    static P: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    let p = *P.get_or_init(|| {
++        let v = std::fs::read_to_string("/data/config/s24-pitch")
++            .ok()
++            .and_then(|t| t.trim().parse::<u32>().ok())
++            .or_else(|| std::env::var("ONEIOS_SCANOUT_PITCH").ok().and_then(|t| t.trim().parse::<u32>().ok()))
++            .or_else(|| match PITCH_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
++                0 => None,
++                v => Some(v),
++            });
++        if let Some(v) = v {
++            logi!("ikernel: scanout: KMS row pitch {v} bytes (S24 Exynos override)");
++        }
++        v
++    });
++    p.filter(|&v| v >= width.saturating_mul(4))
++}
++
++static PITCH_DEFAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// The host row's KMS row pitch for linear frames (bytes), used when neither the file nor the environment sets one.
++pub fn set_pitch_default(v: Option<u32>) {
++    PITCH_DEFAULT.store(v.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
++}
++
++/// S24 Exynos diagnosis (once a session, with /data/config/s24-dump present): 15 s after the first buffer is imported,
++/// its bytes as the GPU wrote them go to /data/session/s24-frame.raw (+ s24-frame.txt), for s24-log.sh to upload.
++fn frame_dump_arm(fd: RawFd, width: u32, height: u32, stride: u32) {
++    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if !std::path::Path::new("/data/config/s24-dump").exists() || ARMED.swap(true, std::sync::atomic::Ordering::Relaxed)
++    {
++        return;
++    }
++    // SAFETY: dup of a descriptor this thread holds; the copy is owned by the thread below.
++    let dup = unsafe { libc::dup(fd) };
++    if dup < 0 {
++        return;
++    }
++    let _ = std::thread::Builder::new().name("s24-dump".into()).spawn(move || {
++        std::thread::sleep(std::time::Duration::from_secs(15));
++        // SAFETY: lseek/mmap/ioctl/munmap/close on the descriptor this thread owns; the mapping is read only and
++        // released before the descriptor.
++        unsafe {
++            let size = libc::lseek(dup, 0, libc::SEEK_END);
++            libc::lseek(dup, 0, libc::SEEK_SET);
++            let mut note = format!("width {width}\nheight {height}\nstride {stride}\ndmabuf_size {size}\n");
++            if size > 0 {
++                let p = libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ, libc::MAP_SHARED, dup, 0);
++                if p == libc::MAP_FAILED {
++                    note.push_str(&format!("mmap failed: {}\n", std::io::Error::last_os_error()));
++                } else {
++                    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
++                    let mut flags: u64 = 1; // DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START
++                    libc::ioctl(dup, DMA_BUF_IOCTL_SYNC as _, &mut flags);
++                    let bytes = std::slice::from_raw_parts(p as *const u8, size as usize);
++                    match std::fs::write("/data/session/s24-frame.raw", bytes) {
++                        Ok(()) => note.push_str("written\n"),
++                        Err(e) => note.push_str(&format!("write failed: {e}\n")),
++                    }
++                    flags = 1 | 4; // DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END
++                    libc::ioctl(dup, DMA_BUF_IOCTL_SYNC as _, &mut flags);
++                    libc::munmap(p, size as usize);
++                }
++            }
++            libc::close(dup);
++            let _ = std::fs::write("/data/session/s24-frame.txt", &note);
++            logi!("ikernel: scanout: s24 frame dump: {}", note.replace('\n', ", "));
++        }
++    });
++}
++
++static PITCH_WIDTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// The host row's ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1 (S24 Exynos): linear frames get a framebuffer as wide as their
++/// pitch, cropped by the plane.
++pub fn set_fb_width_from_pitch(on: bool) {
++    PITCH_WIDTH.store(on, std::sync::atomic::Ordering::Relaxed);
++}
+diff --git a/runtime/xnuhost/src/session.rs b/runtime/xnuhost/src/session.rs
+index 5bf36ec3..a5fe489f 100644
+--- a/runtime/xnuhost/src/session.rs
++++ b/runtime/xnuhost/src/session.rs
+@@ -596,6 +596,10 @@ fn set_switches(config: &Config) {
+     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
+     crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
+     crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
++    crate::cpu::set_idle_poll(config.idle_poll_us);
++    if config.idle_poll_us != 0 {
++        logi!("cpu: an idle vCPU polls up to {} us for an interrupt before it sleeps (idle-poll-us)", config.idle_poll_us);
++    }
+     crate::frame_path::set_probe(config.frame_gap_probe);
+ }
+ 
+@@ -1096,6 +1100,16 @@ fn end_session() -> i32 {
+             v.stat.traps.get()
+         );
+     }
++    if cpu::IDLE_POLL_MAX.load(Ordering::Relaxed) != 0 {
++        let (hits, slept) =
++            (cpu::IDLE_POLL_HITS.load(Ordering::Relaxed), cpu::IDLE_POLL_SLEPT.load(Ordering::Relaxed));
++        logi!(
++            "cpu: idle polling: {} idles ended by an interrupt inside the poll, {} slept (windows now {:?} ticks)",
++            hits,
++            slept,
++            cpu::vcpus().iter().take(cpu::ncpu()).map(|v| v.idle_poll.load(Ordering::Relaxed)).collect::<Vec<_>>()
++        );
++    }
+     sysreg::stats_log(); // which trapped instructions kept the vCPUs busy
+     perf::log(true); // what the trap path cost, step by step (perf.rs)
+     blk::report_all(); // what each disk did, its flushes and their time (blk.rs)
