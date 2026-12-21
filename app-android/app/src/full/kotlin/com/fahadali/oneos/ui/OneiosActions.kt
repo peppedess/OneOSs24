@@ -15,10 +15,13 @@ import com.fahadali.oneos.core.model.OneiosFix
 import com.fahadali.oneos.core.model.OneiosImageChoice
 import com.fahadali.oneos.core.model.OneiosKind
 import com.fahadali.oneos.core.model.OneiosPlain
+import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.core.model.Units
 import com.fahadali.oneos.core.root.OneiosCorefp
 import com.fahadali.oneos.core.root.OneiosFlow
+import com.fahadali.oneos.core.root.OneiosStatus
 import com.fahadali.oneos.session.OneiosConfJob
+import com.fahadali.oneos.session.OneiosGunyahPrefs
 import com.fahadali.oneos.session.OneiosIkernelPrefs
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosToolJob
@@ -90,6 +93,7 @@ internal class OneiosPicker(private val a: AppCompatActivity, saved: Bundle?) {
  * its progress on Set up iOS 27 (OneiosSetupActivity), as an Android system's setup does on Setting up.
  */
 internal object OneiosActions {
+
     /** The button text for [next]; null when there is no button. */
     fun label(a: AppCompatActivity, next: OneiosFlow.Next): String? = when (next) {
         OneiosFlow.Next.WAIT, OneiosFlow.Next.NOT_THIS_PHONE -> null
@@ -176,6 +180,7 @@ internal object OneiosActions {
     fun engineSummary(a: android.content.Context, engine: OneiosEngine, ikernelAvailable: Boolean): String = a.getString(
         when (engine) {
             OneiosEngine.IKERNEL -> if (ikernelAvailable) R.string.oneios_engine_state_ikernel_avail else R.string.oneios_engine_state_ikernel_missing
+            OneiosEngine.GUNYAH -> if (OneiosGunyahPrefs.testedHere()) R.string.oneios_engine_state_gunyah else R.string.oneios_engine_state_gunyah_untested
             OneiosEngine.XNU -> when {
                 !ikernelAvailable && OneiosIkernelPrefs.pendingIkernel(a) -> R.string.oneios_engine_state_ikernel_pending
                 ikernelAvailable -> R.string.oneios_engine_state_xnu_avail
@@ -200,14 +205,68 @@ internal object OneiosActions {
         else OneiosErrors.show(a, R.string.oneios_running_repair_ikernel, a.getString(R.string.oneios_repair_ikernel_busy), R.string.oneios_error_check)
     }
 
-    /** Picker for switching between Hosted XNU (`xnu`) and iKernel (Native) (`ikernel`) in `config/xnuhost.conf`. */
+    /** Why this phone cannot run Gunyah, as root's probe found it. Null: it may try. */
+    fun gunyahBlock(st: OneiosStatus?): Int? = when {
+        st?.gunyahDevice == false -> R.string.oneios_engine_gunyah_no_device
+        st?.gunyahBlocked == "firmware" -> R.string.oneios_engine_gunyah_firmware
+        st?.gunyahBlocked == "reset" -> R.string.oneios_engine_gunyah_reset
+        st?.gunyahBlocked == "refused" -> R.string.oneios_engine_gunyah_refused
+        else -> null
+    }
+
+    /**
+     * Runs [go] once the user accepted that Gunyah is alpha and not tested on this phone. The question comes once per
+     * phone, before the first thing that uses Gunyah: the engine pick, the guest's setup or a switch. Never on the
+     * Galaxy S25, where it was tested.
+     */
+    fun withGunyahDisclaimer(a: AppCompatActivity, go: () -> Unit) {
+        if (!OneiosGunyahPrefs.needsDisclaimer(a)) return go()
+        AlertDialog.Builder(a)
+            .setTitle(R.string.oneios_gunyah_alpha_title)
+            .setMessage(R.string.oneios_gunyah_alpha_message)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_gunyah_alpha_accept) { _, _ ->
+                OneiosGunyahPrefs.acceptDisclaimer(a)
+                go()
+            }
+            .show()
+    }
+
+    fun askPrepareGunyah(a: AppCompatActivity, st: OneiosStatus?) {
+        val no = gunyahBlock(st) ?: return withGunyahDisclaimer(a) { confirmPrepareGunyah(a) }
+        OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(no), R.string.oneios_engine_unavailable_toast)
+    }
+
+    private fun confirmPrepareGunyah(a: AppCompatActivity) {
+        if (!OneiosJob.canStart()) return OneiosErrors.busy(a, R.string.oneios_gunyah_prepare)
+        AlertDialog.Builder(a)
+            .setTitle(R.string.oneios_gunyah_prepare)
+            .setMessage(R.string.oneios_gunyah_prepare_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_gunyah_prepare_start) { _, _ -> OneiosJob.prepareGunyah(a) }
+            .show()
+    }
+
+    /** The guest's own iOS data goes too, so it is asked first. */
+    fun confirmResetGunyah(a: AppCompatActivity) {
+        if (!OneiosJob.canStart() || OneiosToolJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_gunyah_reset)
+        AlertDialog.Builder(a).setTitle(R.string.oneios_gunyah_reset).setMessage(R.string.oneios_gunyah_reset_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_gunyah_reset_run) { _, _ -> OneiosJob.resetGunyah(a) }.show()
+    }
+
+    /**
+     * Picker for switching between Hosted XNU (`xnu`) and iKernel (Native) (`ikernel`) in `config/xnuhost.conf`, and
+     * Gunyah (alpha, on every phone with /dev/gunyah), which the app keeps itself ([OneiosGunyahPrefs]).
+     */
     fun askEngine(a: AppCompatActivity, current: OneiosEngine? = null) {
         val st = OneiosJob.state.status
         if (st?.sessionOpen == true || st?.sessionReturning == true || !OneiosConfJob.canWrite()) {
             OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_error_busy), R.string.oneios_error_engine_hint)
             return
         }
-        val active = current ?: OneiosConfJob.state.show?.let { OneiosConf.engineOf(it) } ?: st?.engine ?: OneiosEngine.XNU
+        val confEngine = OneiosConfJob.state.show?.let { OneiosConf.engineOf(it) } ?: st?.engine ?: OneiosEngine.XNU
+        val active = current ?: OneiosGunyahPrefs.engine(a, st, confEngine)
         val available = st?.ikernelReady == true
         val xnuTitle = a.getString(R.string.oneios_engine_xnu).let {
             if (active == OneiosEngine.XNU) a.getString(R.string.oneios_engine_selected, it) else it
@@ -216,23 +275,52 @@ internal object OneiosActions {
             if (active == OneiosEngine.IKERNEL) a.getString(R.string.oneios_engine_selected, it) else it
         }
         val ikernelLine = a.getString(if (available) R.string.oneios_engine_ikernel_line else R.string.oneios_engine_ikernel_missing)
-        choose(
-            a,
-            R.string.oneios_engine_title,
-            listOf(
-                pair(a, xnuTitle, a.getString(R.string.oneios_engine_xnu_line)) to {
-                    OneiosIkernelPrefs.recordKeepXnu(a)
-                    OneiosConfJob.setEngine(a, OneiosEngine.XNU)
-                },
-                pair(a, ikernelTitle, ikernelLine) to {
-                    if (!available) {
-                        OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_engine_ikernel_missing), R.string.oneios_engine_unavailable_toast)
-                    } else {
-                        OneiosConfJob.setEngine(a, OneiosEngine.IKERNEL)
-                    }
-                },
-            ),
+        val gunyahTitle = a.getString(if (OneiosGunyahPrefs.testedHere()) R.string.oneios_engine_gunyah_badge else R.string.oneios_engine_gunyah_untested_badge).let {
+            if (active == OneiosEngine.GUNYAH) a.getString(R.string.oneios_engine_selected, it) else it
+        }
+        val gunyahNo = gunyahBlock(st)
+        val gunyahLine = a.getString(
+            when {
+                gunyahNo != null -> gunyahNo
+                OneiosGunyahPrefs.testedHere() -> R.string.oneios_engine_gunyah_line
+                else -> R.string.oneios_engine_gunyah_untested_line
+            },
         )
+        val ikernelRecommended = OneiosSystem.ikernelRecommendedOn(
+            OneiosJob.resolvedProfile(),
+            st?.image?.build,
+            android.os.Build.MODEL,
+        )
+        val xnuOption = pair(a, xnuTitle, a.getString(R.string.oneios_engine_xnu_line)) to {
+            OneiosGunyahPrefs.pickConfEngine(a)
+            OneiosIkernelPrefs.recordKeepXnu(a)
+            OneiosConfJob.setEngine(a, OneiosEngine.XNU)
+        }
+        val ikernelOption = pair(a, ikernelTitle, ikernelLine) to {
+            if (!available) {
+                OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_engine_ikernel_missing), R.string.oneios_engine_unavailable_toast)
+            } else {
+                OneiosGunyahPrefs.pickConfEngine(a)
+                OneiosConfJob.setEngine(a, OneiosEngine.IKERNEL)
+            }
+        }
+        val gunyahOption = pair(a, gunyahTitle, gunyahLine) to {
+            if (gunyahNo != null) {
+                OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(gunyahNo), R.string.oneios_engine_unavailable_toast)
+            } else {
+                withGunyahDisclaimer(a) {
+                    OneiosGunyahPrefs.pickGunyah(a)
+                    OneiosIkernelPrefs.setPendingLatest(a, false)
+                    OneiosJob.refresh(a)
+                }
+            }
+        }
+        val ordered = if (ikernelRecommended) {
+            listOf(ikernelOption, xnuOption, gunyahOption)
+        } else {
+            listOf(xnuOption, ikernelOption, gunyahOption)
+        }
+        choose(a, R.string.oneios_engine_title, ordered)
     }
 
     /** The runtime's other ways (an older release, a file), for the runtime section of iOS 27's page. */
@@ -267,11 +355,12 @@ internal object OneiosActions {
 
     /**
      * Make iOS image ([OneiosToolJob.Flow.MAKE_IMAGE]), asked first: which iOS this phone makes when it offers more
-     * than one ([OneiosJob.imageChoices]: "iOS 27.2.1 (24B156), recommended" first, then "iOS 27.0.1 (24A446), older",
-     * each with its download and the room it needs; the Galaxy A56 only iOS 16.5),
-     * then the pick's download (about 11 GB from Apple, once; iOS 16.5 about 5.8 GB), the free room it needs while it
-     * builds (the choice's room; the tool checks the exact room itself before it downloads anything) and the room this
-     * phone has now. The pick is what make-image builds. While the flow runs, its screen opens instead.
+     * than one ([OneiosJob.imageChoices]: "iOS 27.3 (24C69), recommended" first, then "iOS 27.2.1 (24B156), older",
+     * then "iOS 27.0.1 (24A446), older", each with its download and the room it needs; the Galaxy A56 only iOS 16.5),
+     * then the pick's download (about 11-12 GB from Apple, once; iOS 16.5 about 5.8 GB), the free room it needs while
+     * it builds (the choice's room; the tool checks the exact room itself before it downloads anything) and the room
+     * this phone has now. The pick is what make-image builds for both Hosted XNU and iKernel. While the flow runs, its
+     * screen opens instead.
      */
     fun makeImage(a: AppCompatActivity) {
         if (OneiosToolJob.state.busy) {
@@ -290,7 +379,7 @@ internal object OneiosActions {
     }
 
     /** Make iOS image's confirm for [image]: its download, its room and this phone's free room; Make it starts that build. */
-    private fun confirmMakeImage(a: AppCompatActivity, image: OneiosImageChoice) {
+    fun confirmMakeImage(a: AppCompatActivity, image: OneiosImageChoice) {
         val free = runCatching { android.os.StatFs(android.os.Environment.getDataDirectory().path).availableBytes }.getOrNull()
         val text = buildString {
             append(a.getString(R.string.oneios_make_image_confirm, Units.bytes(image.downloadBytes), Units.bytes(image.roomBytes), "${image.version} (${image.build})"))
@@ -304,7 +393,10 @@ internal object OneiosActions {
             }
         }
         val d = AlertDialog.Builder(a).setTitle(image.title).setMessage(text)
-            .setPositiveButton(R.string.oneios_make_image_start) { _, _ -> OneiosToolActivity.start(a, OneiosToolJob.Flow.MAKE_IMAGE, image.build) }
+            .setPositiveButton(R.string.oneios_make_image_start) { _, _ ->
+                OneiosIkernelPrefs.setPendingLatest(a, false)
+                OneiosToolActivity.start(a, OneiosToolJob.Flow.MAKE_IMAGE, image.build)
+            }
             .setNegativeButton(android.R.string.cancel, null)
         d.show()
     }
@@ -339,6 +431,14 @@ internal object OneiosActions {
         AlertDialog.Builder(a).setTitle(R.string.oneios_remove).setMessage(R.string.oneios_remove_confirm)
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.oneios_remove_run) { _, _ -> OneiosJob.remove(a) }.show()
+    }
+
+    /** The iOS 27.2.1 copy the 27.3 update replaced. There is no way back to it, so it is asked first. */
+    fun confirmRemoveOldIos(a: AppCompatActivity) {
+        if (!OneiosJob.canStart() || OneiosToolJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_old_ios)
+        AlertDialog.Builder(a).setTitle(R.string.oneios_old_ios).setMessage(R.string.oneios_old_ios_confirm)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_old_ios_run) { _, _ -> OneiosJob.removeOldIos(a) }.show()
     }
 
     /** The kept kernel set becomes the image's again (root's `restore kernel`, with its own receipt). */
@@ -405,6 +505,10 @@ internal object OneiosActions {
             OneiosFlow.Job.CHECK -> R.string.oneios_running_check
             OneiosFlow.Job.REPAIR_IKERNEL -> R.string.oneios_running_repair_ikernel
             OneiosFlow.Job.UPDATE_IKERNEL -> R.string.oneios_running_update_ikernel
+            OneiosFlow.Job.REMOVE_OLD_IOS -> R.string.oneios_running_old_ios
+            OneiosFlow.Job.GUNYAH_PREPARE -> R.string.oneios_gunyah_prepare_running
+            OneiosFlow.Job.GUNYAH_RESET -> R.string.oneios_gunyah_reset_running
+            OneiosFlow.Job.CLEAN_STORAGE -> R.string.oneios_usage_running
             OneiosFlow.Job.DOWNLOAD_RUNTIME -> R.string.oneios_running_download
             OneiosFlow.Job.IMPORT_RUNTIME -> R.string.oneios_running_import_runtime
             OneiosFlow.Job.IMPORT_IMAGE -> R.string.oneios_running_import_image

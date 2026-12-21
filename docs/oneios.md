@@ -1,5 +1,23 @@
 # iOS (OneiOS)
 
+**iKernel (Native)** is the recommended default engine on supported iOS 27 phones (Galaxy S24 Ultra, S25/S25+/S25 Ultra,
+S26/S26 Ultra, S23 series, Z Fold5/6/7, Z Flip5/7, etc.) whenever a runtime with `bin/ikernel` and `bin/ikernel-gpuhost`
+is staged and the user has not explicitly picked another engine. **Hosted XNU (`xnuhost`)** is the compatibility
+fallback (and default on hosted-only devices such as Galaxy A35, A55, A56, and S22+).
+
+**Gunyah (native VM)** is very experimental, buggy, and not recommended on most phones. It appears last in **Runtime
+engine** (below iKernel and Hosted XNU), is never selected automatically by default on any phone, and shows a one-time
+disclaimer before the first engine pick, guest setup, or switch (`OneiosGunyahPrefs`, `alpha_accepted`). It was tested
+only on the base Galaxy S25 (SM-S931B). A phone without `/dev/gunyah` is told so in the picker, as is any phone blocked
+by the runtime's probe (`gunyah-blocked firmware|reset|refused`, from `oneios_gunyah.sh --check-device`), such as locked
+Samsung SM8650 firmware (Galaxy S24 Ultra) or a phone where the last Gunyah start was refused or restarted the phone.
+Guest setup is refused there too, before its download.
+
+When Gunyah is explicitly selected and the runtime includes the Gunyah guest kit, **Prepare Gunyah guest** appears on
+the iOS page. OneOS asks before downloading from Apple and shows preparation progress while One UI remains running.
+Setup stages the guest separately from the hosted image and keeps any existing Gunyah data. Switching is
+a separate action. [Gunyah setup guide](https://github.com/akshaynexus/OneiOS/blob/main/docs/gunyah.md#on-phone-setup-with-the-guest-kit)
+
 OneiOS integrates Apple's iOS as a OneOS-style session alongside One UI. Unlike OneOS's Android guests, OneiOS is not an
 `ImageRef` and uses no Android framework overlays or guard jars: One UI's framework stops, and the session starts
 **`xnuhost`** — OneiOS's source-built XNU running as a userspace Linux process on One UI's kernel — against an iOS image
@@ -17,10 +35,10 @@ the contract between the two repositories.
 
 | Tier | Devices | iOS build(s) | Gate behavior |
 |---|---|---|---|
-| **Tested & working** | Samsung Galaxy S24 Ultra (`SM-S928`, `e3q`, `SM8650`, profile `s-ultra-8650`, incl. `SM-S928B/U/U1/W/N/0`) | iOS 27.2.1 (`24B156`, recommended), iOS 27.0.1 (`24A446`) | Experimental warning + acknowledgement tick required before every switch. |
-| **Offered (untested)** | Galaxy S25 / S25+ / S25 Ultra (`SM-S931/S936/S938`, `pa1q/pa2q/pa3q`, `SM8750`) | iOS 27.2.1 (`24B156`, recommended) / `24A446` | Shown with explicit not-this-phone warning, device note, and acknowledgement tick. |
-| **Offered (untested)** | Galaxy S26 / S26 Exynos / S26 Ultra (`SM-S942`/`SC-51G`/`SM-S948`, `m1q/m1s/m3q`, `SM8850`/`s5e9965`) | iOS 27.2.1 (`24B156`, recommended) / `24A446` | Shown with explicit not-this-phone warning, device note, and acknowledgement tick. |
-| **Offered (untested)** | Galaxy S23 (`SM-S911`, `dm1q`, `SM8550`) | iOS 27.2.1 (`24B156`, recommended) / `24A446` | Shown with explicit not-this-phone warning, device note, and acknowledgement tick. |
+| **Tested & working** | Samsung Galaxy S24 Ultra (`SM-S928`, `e3q`, `SM8650`, profile `s-ultra-8650`, incl. `SM-S928B/U/U1/W/N/0`) | iOS 27.3 (`24C69`, recommended), iOS 27.2.1 (`24B156`), iOS 27.0.1 (`24A446`) | Experimental warning + acknowledgement tick required before every switch. |
+| **Offered (untested)** | Galaxy S25 / S25+ / S25 Ultra (`SM-S931/S936/S938`, `pa1q/pa2q/pa3q`, `SM8750`) | iOS 27.3 (`24C69`, recommended) / `24B156` / `24A446` | Shown with explicit not-this-phone warning, device note, and acknowledgement tick. |
+| **Offered (untested)** | Galaxy S26 / S26 Exynos / S26 Ultra (`SM-S942`/`SC-51G`/`SM-S948`, `m1q/m1s/m3q`, `SM8850`/`s5e9965`) | iOS 27.3 (`24C69`, recommended) / `24B156` / `24A446` | Shown with explicit not-this-phone warning, device note, and acknowledgement tick. |
+| **Offered (untested)** | Galaxy S23 (`SM-S911`, `dm1q`, `SM8550`) | iOS 27.3 (`24C69`, recommended) / `24B156` / `24A446` | Shown with explicit not-this-phone warning, device note, and acknowledgement tick. |
 | **Offered (untested)** | Galaxy A56 (`SM-A566`, `a56x`, `s5e8855`, profile `a56`) | iOS 16.5 (`20F66`, prelinked with `24A446` XNU) | Shown with explicit warning and acknowledgement tick; Make iOS image builds `20F66` only. |
 | **Experimental** | Galaxy A55 (SM-A556, a55x, s5e8845, profile a55) | iOS 16.5 (20F66, prelinked with 24A446 XNU) | Hosted only. Requires a OneiOS runtime with the galaxy-a55 row from [OneiOS #209](https://github.com/akshaynexus/OneiOS/pull/209). Contributor-reported boot and brightness on SM-A556E; this combined build has not been tested on hardware. |
 | **Not supported** | All other devices | — | **Completely hidden** (`OneiosSystem.offeredOn` / `offeredOnHost`); never shown in Systems. |
@@ -100,8 +118,9 @@ paths).
 | **Read-only inspection** | `status`, `logs`, `logfile`, `switchlog <offset>` | `status` answers without creating a stage if absent and runs quick stat/id preflight (`ONEIOS_CHECK_QUICK=1`). Log reads require a single-link regular file, reject symlinks and have time limits. The switch follower reads only `switch.log` and accepts a decimal byte offset. |
 | **Package & kernel staging** | `begin`, `receive`, `script`, `finish` (`runtime\|image\|kernel`), `restore kernel`, `kbinput`, `kbcache`, `kbclean`, `remove` | Writes only inside `$STAGE`. Verifies byte count and SHA-256 on every file received. `script` stages only the pinned boot-status assets (`boot_status.sh`, `OneOSBootStatus.dex`, `oneos_boot_icon.png`). `remove` refuses during an active session. |
 | **Session config** | `conf` (`load\|show\|check\|set\|unset\|write\|write-force\|restore\|engine`) | Reads/edits `$STAGE/config/xnuhost.conf` atomically via the staged `oneios-tool` (and `conf engine` for `xnu` vs `ikernel`) without modifying `image/` or `manifest.json`. |
-| **Native iOS update** | `update-ikernel` | Downloads, migrates, selects and verifies iOS 27.3 while stopped. A separate switch requires user confirmation. |
+| **Native iOS update** | `update-ikernel`, `remove-old-ios` | `update-ikernel` downloads, migrates, selects and verifies iOS 27.3 while stopped (accepts staged `24B156` or `24C69` images; with no native root yet it prepares from the staged image first). A separate switch requires user confirmation. `remove-old-ios` deletes the copy that update replaced (`oneios-tool phone ikernel old-v54 --remove`, or unused `.v54-*` leftovers when `ikernel-root` is absent), on any selected engine while iOS is stopped. |
 | **Native iOS storage** | `ikernel-storage show\|auto\|<GiB>` | Measures the prepared iKernel root or updates the shared capacity with the verified runtime tool while iOS is stopped. |
+| **iOS storage use** | `storage show`, `storage clean <downloads\|kernel-backup\|ikernel\|hosted-data>...` | `show` reads only: one `du` over the stage and the Gunyah guest, as `storage-item <id> <KiB>` and `storage-free <KiB>` results (ids `image`, `runtime`, `hosted-data`, `ikernel`, `other`, `gunyah`, `old-ios`, `kernel-backup`, `downloads`; a file linked into two places counts once, where it is in use). `clean` deletes downloads/build caches (including inactive `kb-*` and interrupted repairs), the kept older kernel, or unused engine data (`ikernel` only when Hosted XNU/Gunyah is selected; `hosted-data` only when iKernel/Gunyah is selected); it refuses during a session, with the stage mounted, or while a download or build runs. The "iOS storage" page deletes replaced native copies with `remove-old-ios` (on every engine) and the Gunyah guest with `gunyah-reset`. |
 | **On-phone tooling & checks** | `tool`, `untool`, `check`, `uncheck`, `checkfile` | Runs verified `runtime/bin/oneios-tool serve` (stdio JSON-RPC) or staged hardware check tools beside One UI. Refuses during an active session; `uncheck` restores backlight/ALS/display state after a stop or timeout. |
 | **Session control** | `switch <versionCode> <ack> [hosted\|takeover] [xnu\|ikernel]`, `return` | Executes verified `$STAGE/runtime/scripts/oneios_switch.sh` and `oneios_return.sh` detached in `init`'s mount namespace. `switch` runs full preflight hashing before touching One UI. With `ikernel` active, root verifies `runtime/bin/ikernel` and `runtime/bin/ikernel-gpuhost`, forces `ONEIOS_SESSION_MODE=takeover`, and exports `ONEIOS_ENGINE=ikernel`. `return` is a no-op if no session is open. |
 | **FairPlay, Apple ID shim and SAPD pieces** | `patches`, `addon-merge`, `sapd-place <kitdir>`, `sapd-kit <dir>`, `corefetch <dir>`, `corefp-place <apk...\|dir>` | `patches` is read only: the staged `oneios-tool image patches --stage STAGE` names every piece (`@@PATCH <id> <applied\|missing\|unknown> <detail>` in the fixed id order `kernel`, `kernel-fairplay`, `kernel-service-addon`, `kernel-sapd-inject`, `kernel-appleid-compat`, `addon`, `shim-appleid`, `shim-activation`, `shim-location`, `shim-fairplay`, `sapd-service`, `sapd-mescal`, `sapd-assets`, `corefp-kit`, `conf`, `boot`, then `@@PATCHES done: N items, A applied, M missing, U unknown`), and root answers `@@RESULT patch <id> <state> <detail>` per item and `@@RESULT patches <applied> <missing> <unknown>`; it writes nothing. `addon-merge` (`image addon-merge`) and `sapd-place` (`image sapd-place --kit`) write `kernel.kc.gpuaddon`, `overlay/userland/owner-trust.json` and the set's `manifest.json` into root's empty scratch folder; root checks every word of the `@@ADDON`/`@@SAPD placed:` line and every file (size, SHA-256, nothing else), rewrites `image.sha256` and `image.ids` and moves the three files in. `sapd-kit` (`sapd kit-fetch --out DIR`) checks every `@@KIT file: PATH SHA256 BYTES` line against what the tool wrote. `corefetch` (`corefp fetch --out DIR`) downloads Apple Music's APK/XAPK from APKPure (never installed) and checks every `@@APKFET file: PATH SHA256 BYTES` line; `corefp-place` extracts `libCoreFP.so` from an installed package's APKs (`base.apk` plus any Play Store `splitSourceDirs` under `/data/app/~~.../`, owned by `system` 1000 or `root` 0) or a fetched stage folder (removing the fetched folder once placed or empty). All refuse during a session, refuse a runtime whose tool has no command ("needs a newer runtime"), and a refusal leaves the staged set exactly as it was. |
@@ -157,9 +176,13 @@ Every safety mechanism for returning to One UI runs on One UI's side of the kern
 
 ### Optional Android takeover mode
 
-On profiles that support it (`s-ultra-8650`, `s-ultra-8850`), the Switch confirm sheet offers an opt-in **Android
-takeover** toggle (`session-mode=takeover`). Before stopping One UI, preflight verifies `xnuhost --host-info` reports
-`takeover=yes`. In takeover mode, `xnuhost` grabs only the touchscreen (`sec_touchscreen`, never key devices), the
+The Switch confirm sheet offers an opt-in **Android takeover** toggle (`session-mode=takeover`) on every phone (since
+2026-12-18; before, only the `s-ultra-8650` and `s-ultra-8850` profiles). It was tested only where OneiOS's host
+table (`devices.json`) has `takeover: true`, or on those two profiles. On any other phone, the sheet shows one more
+tick, `OneiosSystem.TAKEOVER_UNTESTED_ACK`, while the takeover is on (iKernel, or the toggle ticked), and Switch
+needs it then. Before stopping One UI, preflight verifies that `xnuhost --host-info` reports `takeover=yes` or
+`takeover=untested` (it warns on `untested`). A runtime up to 0.1.94 reports `takeover=no` there, and the switch
+refuses it. In takeover mode, `xnuhost` grabs only the touchscreen (`sec_touchscreen`, never key devices), the
 switch stops non-critical services listed in `takeover-stops` (restarted in Gate B), optionally reclaims caches, and
 runs a host-side battery-temperature CPU cap (50 °C / 52 °C / 55 °C return trigger). All state is restored on return.
 
@@ -181,9 +204,14 @@ Alongside the default **Hosted XNU** engine (`engine=xnu`), OneOS supports switc
   runtime-packaged `oneios_switch.sh`. All return-to-One-UI safeguards (volume-key chord, host watcher, wakelock,
   watchdog feeder, and `oneios_return.sh` in-place restore / reboot failsafe) stay active.
 - **Update to iOS 27.3** is available on the iOS page in One UI for a prepared default iPhone18,2 native
-  iOS 27.2.1 (24B156) installation. If the staged tool predates the update command, tapping this row first checks
-  for and installs a newer OneiOS runtime through the normal release downloader. The app checks the native build
-  again before downloading firmware. A matching runtime must be published or imported for this to work.
+  iOS 27.2.1 (24B156) installation. If the staged tool predates the update command **or** the staged runtime
+  lacks a complete OneiOS.app, the row first checks for and installs a newer OneiOS runtime through the normal
+  release downloader. Status reports `native-companion missing` for a missing, empty, unowned or unlisted
+  executable, Info.plist or app icon. This quick check does not replace the installer's verification.
+  The app checks the native build and prerequisites again before downloading firmware. If no newer release
+  supplies the companion, import a complete runtime before retrying. Do not erase the existing iOS files.
+  Finish or cancel an in-progress OneOS APK installation before starting an upgrade; replacing the app can
+  stop the migration worker.
   Allow 11.9 GB of downloads from Apple and 36 GiB free plus room for a copy of your iOS data. The verified
   runtime tool checks the pinned firmware and installs a separate native root and disk, keeping the old pair.
   Interrupted downloads can resume. A previous migration or existing slot blocks replacement to protect user data.
@@ -192,18 +220,36 @@ Alongside the default **Hosted XNU** engine (`engine=xnu`), OneOS supports switc
   The runtime prerequisite replaces the runtime files only. The native installer handles the separate copy of
   guest data and registration of the OneiOS app in the new installation.
   After a successful update and fresh preflight, choose **Switch to iOS 27.3** with the normal safety checks
-  or **Later** to stay in One UI. No firmware download or switch starts automatically.
+  or **Later** to stay in One UI. No switch starts automatically, and no download beyond a new install's own 27.3 pick.
 
   On first start, iOS may ask you to finish setup. Follow the prompts without erasing data. Check your apps,
   including OneiOS, and your personal files. The retained installation is a separate copy. Changes made after
   the upgrade do not sync between versions. **Remove the iOS files** deletes both installations and their data.
+  **Delete the old iOS 27.2.1 copy** (shown while status says `native-old 1`) deletes only the replaced system, its
+  disk and its data copy, after a confirmation. There is no way back to it.
 
-  The optional `status` record `native 24B156`, `native 24C69` or `native runtime` comes from a verified staged
-  tool check. The last value means that the tool lacks `update-v54`. The root verb accepts no arguments and runs
+  **New installs and version alignment:** **Make iOS image** offers **iOS 27.3 (24C69), recommended** first (followed by
+  27.2.1 `24B156` and 27.0.1 `24A446`), building one `24C69` image set directly from Apple for both Hosted XNU and
+  iKernel (`prepare-v54` prepares `24C69` directly from a staged `24C69` image). `status` reports `native <build>` and
+  `native-old 1` on every engine whenever `ikernel-root` or `.v54-*` copies exist. When iKernel is already on `24C69`
+  while the Hosted XNU image is still on an older build, the iOS page and **iOS storage** show **Update Hosted XNU to
+  iOS 27.3** to align both engines on the same `24C69` image without losing data.
+
+  The optional `status` record `native 24B156`, `native 24C69`, `native unprepared` or `native runtime` comes from a
+  verified staged tool check. `unprepared`: iKernel is selected and the 24B156 image has no native root yet.
+  `runtime`: the tool lacks `update-v54`. The root verb accepts no arguments and runs
   `$STAGE/runtime/bin/oneios-tool phone ikernel update-v54 --local "$STAGE"`. OneOS requires success and a single
   `native 24C69` result, then repeats status before presenting the switch dialog. Host-tested only. The app flow
   has not been booted on a phone.
-- **iOS storage** is under **On this phone** on the iOS page when iKernel is selected. Return to One UI first.
+- **iOS storage** is under **On this phone** on the iOS page, with every engine. Return to One UI first. It shows what
+  each iOS installation uses (with version/build labels for Hosted XNU and iKernel) and the phone's free space, then
+  the old and unused files that can go, each with its size and a tick: downloads and old build caches (ticked by
+  default, including inactive `kb-*` folders and repair backups), replaced old native iOS copies and leftover `.v54-*`
+  archives (shown and deletable on every engine), the kernel before the last update, unused other-engine data
+  (`ikernel` when Hosted XNU/Gunyah is selected; `hosted-data` when iKernel/Gunyah is selected, both unchecked by
+  default), and the Gunyah guest. **Free** asks once and deletes them. What the active engine runs from is shown and
+  cannot be deleted there.
+- **Change how much space iOS can use**, on the same page with iKernel, opens the size limit.
   Opening the editor measures the native iOS files once and shows used and available space alongside free space
   on the phone. **Automatic** uses the available shared space while keeping 2 GiB for One UI. For a smaller or
   larger limit, choose **Custom capacity (GiB)**, enter the desired total in whole GiB and tap **Save**.
@@ -311,7 +357,9 @@ reuses OneOS's One UI layouts and components:
   dismissible update banner/card and a scrollable **Update Available + Changelog** dialog displaying version, release
   date, APK size, SHA-256 verification status, formatted markdown sections/bullets, **Download & Install** (with live
   progress, SHA-256 + signing verification, root `selfupdate` or Android `PackageInstaller`), **Later** (per-tag snooze),
-  and **View on GitHub**. Also provides a **What's New / Changelog** viewer in Settings and About, shown once after an
+  and **View on GitHub**. Installing an APK update ignores automatic read-only status/stage/log checks (`StageCheck`,
+  `LogJob`, `OneiosJob` checks, read-only `oneios-tool` queries) and only blocks while a mutating setup, write, delete,
+  or switch job is active. Also provides a **What's New / Changelog** viewer in Settings and About, shown once after an
   app upgrade when matching release notes are available.
 
 - **Systems card & iOS page (`OneiosActivity`):** Displays phone/stage status, runtime engine selector (**Hosted XNU**
@@ -330,8 +378,8 @@ reuses OneOS's One UI layouts and components:
   independently of Android's `StageCheck`. A refused switch includes the plain-language reason, available
   root detail and **Copy error**. The app filters the diagnostic before displaying or copying it.
 - **Make iOS image (`OneiosToolActivity`, `OneiosMakeImage`):** Runs `oneios-tool serve make-image` directly on the
-  phone with live step progress, byte rates, pause/resume/cancel, and build selection (`24B156` recommended or `24A446` on iOS 27
-  devices; `20F66` on Galaxy A55 and A56). Also supports importing a prebuilt `.tar.zst` image set.
+  phone with live step progress, byte rates, pause/resume/cancel, and build selection (`24C69` recommended, `24B156`,
+  or `24A446` on iOS 27 devices; `20F66` on Galaxy A55 and A56). Also supports importing a prebuilt `.tar.zst` image set.
 - **Kernel updates (`OneiosKernelUpdate`):** Fetches and caches Apple's pinned kernelcache per build into `kb/` (or
   `kb-<BUILD>/`), prelinks `kernel.kc` using the staged runtime's `kernel/` and `lib/kb/<build>/`, and preserves the
   prior kernel in `kernel.prev/` for one-tap rollback (`restore kernel`).
@@ -339,15 +387,45 @@ reuses OneOS's One UI layouts and components:
   `gpuctl`, `displayctl`, `brightctl`, `camctl`) while One UI keeps running, classifying results via `oneios-tool checks
   classify` (with local fallback), enforcing per-check timeouts, and restoring backlight/ALS/display state on stop or
   timeout.
-- **Session logs & bug reports (`OneiosLogsActivity`, `OneiosLogActivity`, `OneiosBugReport`, `OneiosReporting`, `OneiosTrackerReport`):** Views
-  `session/xnuhost.log`, the five prior rotated logs, and switch/return/display/feeder logs with chunked loading, search,
-  and level chips (`E`, `!!`, `panic`, `guest`). Summarizes boot progress, panics, and exit causes via `oneios-tool
-  serve log-summary` (with local fallback). Guided **Reports and issue progress** (`OneiosReporting`) collects a
-  redacted ZIP via `oneios-tool serve log-bundle` (`OneiosLogsJob.collectRedactedBundle`) and submits reports (with or
-  without logs) to `POST /api/reports` on `BuildConfig.ONEIOS_TRACKER_URL` (default `https://hackios.appaiproxy.com`)
-  when a `report:write` key is provided at build time (`-Poneios.trackerKey`, `ONEIOS_TRACKER_KEY`, or
-  `~/.oneios-tracker-key`), returning a copyable Report ID (`#N`) and linked GitHub issue, and tracking status via
-  `GET /api/reports/{id}`. **What’s broken?** requires a nonblank description even with logs attached.
+- **Failed OneiOS operations & crash fallback (`OneiosUpgradeReports`, `OneiosCrashReports`, `OneiosCrashDetect`):**
+  Open **Reports and issue progress → Last failed OneiOS operation** to read, copy, or turn the most recent
+  filtered failure log into a report, even without a tracker key. **Report failed setup, upgrades, and crashes
+  automatically** is off by default, independent of performance telemetry and manual log sharing. Choose once at a
+  native update, from a crash banner, or in **Log sharing settings**. Turning it off clears queued uploads.
+  Cancelled tasks do not file reports. A later status check recovers an interrupted native upgrade if its original
+  build is still active, and checks whether the last returned iOS session ended in a crash/panic/failsafe
+  (deduplicated by session key so a crash is never reported or prompted twice).
+  With consent, failed setup, Gunyah setup, Make iOS image, iKernel repair, runtime/image/kernel/add-on updates,
+  switch/boot failures, and crashed iOS sessions send a private redacted report to the tracker (with active
+  non-identity `xnuhost.conf` settings — strictly stripping all `identity*` keys, `ios16-serial`,
+  `keystore-tee-alias`, `host-props`, `host-root`, UUIDs, and private paths). A public GitHub issue shows the
+  general cause only. Up to six queued failure reports are retained for offline retry over 24 hours, and every
+  submitted report is saved via `OneiosReporting.rememberSubmitted` so it immediately appears in **Reports and
+  issue progress**. When automatic reporting is off, a newly crashed iOS session offers a 1-tap banner on
+  `OneiosActivity` (**Send report**, **Always auto-report & send**, **Dismiss**), and error dialogs/cards
+  (`OneiosErrors`) offer a 1-tap **Report error** button prefilled with the failing operation and error details.
+- **Session logs, Reports & issue progress (`OneiosLogsActivity`, `OneiosLogActivity`, `OneiosReportsActivity`, `OneiosIssueDetailActivity`, `OneiosBugReport`, `OneiosReporting`, `OneiosTrackerReport`, `OneiosIssueThread`):**
+  Views `session/xnuhost.log`, the five prior rotated logs, and switch/return/display/feeder logs with chunked
+  loading, search, and level chips (`E`, `!!`, `panic`, `guest`). Summarizes boot progress, panics, and exit causes
+  via `oneios-tool serve log-summary` (with local fallback). Tapping **Reports and issue progress** opens the
+  dedicated One UI `OneiosReportsActivity`, which merges saved tracker reports and watched GitHub issues into
+  deduplicated cards with live status badges (**Fixed**, **Being worked on** / **Maintainer replied**, **Open**,
+  **Closed**), comment counts, dates, and latest-comment previews. Tapping any card opens
+  `OneiosIssueDetailActivity` to read the full summary and up to the latest 30 GitHub comments (with a highlighted
+  `Maintainer` badge for `akshaynexus`, selectable text, clickable links, and a link to GitHub for earlier comments).
+  Sending a report (`OneiosReporting`) shows a 3-step visual progress dialog with live horizontal progress bar and
+  byte/percentage counter during redacted log ZIP upload, attaches active non-identity `xnuhost.conf` settings, and
+  links straight into `OneiosIssueDetailActivity` after submission. All GitHub lookups remain unauthenticated public
+  GETs to `https://api.github.com/repos/akshaynexus/OneiOS/...` capped at 512 KiB.
+  Guided **Reports and issue progress** (`OneiosReporting`) collects a redacted ZIP via `oneios-tool serve log-bundle`
+  (`OneiosLogsJob.collectRedactedBundle`) and submits reports (with or without logs) to `POST /api/reports` on
+  `BuildConfig.ONEIOS_TRACKER_URL` (default `https://hackios.appaiproxy.com`) when a `report:write` key is provided
+  at build time (`-Poneios.trackerKey`, `ONEIOS_TRACKER_KEY`, or `~/.oneios-tracker-key`), returning a copyable
+  Report ID (`#N`) and linked GitHub issue, and tracking status via `GET /api/reports/{id}`. **What’s broken?**
+  requires a nonblank description even with logs attached.
+  Apple ID sign-in/verification and FairPlay are known work-in-progress issues. A mention in **What’s broken?**
+  returns the user to the intact draft before preview. For mixed reports, remove those details and describe
+  only the separate problem; the app does not silently delete any text.
   **What works?** and **What changed?** are optional. Validation preserves the draft.
   Reports label the installed app version and code, Android release and build, runtime, iOS release and
   build, kernel IDs, engine and ABI when available. For each attached log the tracker also receives
@@ -381,10 +459,11 @@ reuses OneOS's One UI layouts and components:
   report menu offers the latest session or all retained sessions without changing automatic sharing. Turning sharing
   off clears the pending batch and stops further sends. OneOS's
   redacted *Collect logs* (`assets/logs/collect.list`) also collects `oneios/` logs.
-- **Switches & config editor (`OneiosSwitchesActivity`, `OneiosConfEditActivity`):** Dedicated **Runtime engine**
-  selector (**Hosted XNU** vs **iKernel (Native)**), graphical toggle list driven by
-  `runtime/lib/switches.json`, and a raw text editor for `$STAGE/config/xnuhost.conf`, validated through `oneios_root.sh
-  conf` without touching `image/` or `manifest.json`.
+- **Switches & config editor (`OneiosSwitchesActivity`, `OneiosConfEditActivity`, `OneiosIkernelFeatures`):** Dedicated
+  **Runtime engine** selector (**Hosted XNU** vs **iKernel (Native)**), graphical toggle list driven by
+  `runtime/lib/switches.json` (including a multi-choice 10-feature checklist with raw-text fallback for
+  `ikernel-features`, preserving unknown future tokens), and a raw text editor for `$STAGE/config/xnuhost.conf`,
+  validated through `oneios_root.sh conf` without touching `image/` or `manifest.json`.
 - **FairPlay, Apple ID shim and SAPD pieces (`OneiosPatchesActivity`, `OneiosPatches`):** Reachable from the iOS page's
   overflow menu when a runtime and an image set are staged. One row per piece the staged runtime's
   `oneios-tool image patches` names (root's read-only `patches` verb), each Applied / Missing / Unknown with a short

@@ -56,6 +56,21 @@ enrolment flow), the guest reaching the phone's fingerprint sensor through AIDL
 guest (`switcher/assets/guest_prepare.sh`, "Guest biometrics"). OneOS added the removal guard
 (`switcher/patches/guest_no_biometric_remove.py`) before shipping them.
 
+## iOS 27 on Gunyah, by Cris
+
+<https://github.com/crisazas> made iOS 27 run in native EL1/EL0 on Qualcomm's
+Gunyah hypervisor on a locked-bootloader Galaxy S25 (SM-S931B), on the `ios`
+branch of [crisazas/OneOS](https://github.com/crisazas/OneOS). That stack is
+iOS and runtime code, so it lives in OneiOS as its Gunyah runtime
+(`runtime/gunyah/`, `oneios-tool build gunyah` and `kernel/native-vm/gunyah/`,
+with Cris's credits and licences). This app only
+offers it. With no manual selection, only the base Galaxy S25 (SM-S931*)
+defaults to Gunyah, and only when root finds /dev/gunyah, the runtime
+components and the separate guest files in `/data/local/tmp/oneos-ios`.
+Otherwise the configured engine stays active. Every other phone can pick
+Gunyah as an alpha option after a one-time disclaimer that it is not tested
+there, and the switch gets `engine=gunyah`.
+
 ## The OneOS website, by fouadd
 
 <https://github.com/fouadd123>, [pull request #237](https://github.com/fahadalijaved/OneOS/pull/237)

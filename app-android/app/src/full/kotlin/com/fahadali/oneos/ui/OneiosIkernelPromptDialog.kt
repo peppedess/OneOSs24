@@ -11,7 +11,9 @@ import androidx.appcompat.app.AlertDialog
 import com.fahadali.oneos.R
 import com.fahadali.oneos.core.model.OneiosEngine
 import com.fahadali.oneos.core.model.OneiosIkernelPrompt
+import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.session.OneiosConfJob
+import com.fahadali.oneos.session.OneiosGunyahPrefs
 import com.fahadali.oneos.session.OneiosIkernelPrefs
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosToolJob
@@ -30,6 +32,12 @@ internal object OneiosIkernelPromptDialog {
         if (a.isFinishing || a.isDestroyed) return null
         val job = OneiosJob.state
         val st = job.status
+        if (OneiosGunyahPrefs.engine(a, st) == OneiosEngine.GUNYAH) return null
+        val ikernelRecommended = OneiosSystem.ikernelRecommendedOn(
+            OneiosJob.resolvedProfile(),
+            st?.image?.build,
+            android.os.Build.MODEL,
+        )
         val audience = OneiosIkernelPrompt.audienceToOffer(
             OneiosIkernelPrompt.Input(
                 offered = job.offered == true,
@@ -41,6 +49,7 @@ internal object OneiosIkernelPromptDialog {
                 sessionBusy = job.busy || OneiosToolJob.state.busy || OneiosConfJob.state.busy ||
                     st?.sessionOpen == true || st?.sessionReturning == true,
                 statusLoaded = st != null,
+                ikernelRecommended = ikernelRecommended,
             ),
         ) ?: return null
 
@@ -102,6 +111,7 @@ internal object OneiosIkernelPromptDialog {
             .setTitle(R.string.oneios_ikernel_prompt_title)
             .setView(ScrollView(a).apply { addView(root) })
             .setPositiveButton(R.string.oneios_ikernel_prompt_try) { _, _ ->
+                OneiosGunyahPrefs.pickConfEngine(a)
                 if (ikernelReady && OneiosConfJob.canWrite()) {
                     OneiosIkernelPrefs.recordTryIkernel(a, appliedImmediately = true)
                     OneiosConfJob.setEngine(a, OneiosEngine.IKERNEL)
@@ -112,6 +122,7 @@ internal object OneiosIkernelPromptDialog {
                 }
             }
             .setNegativeButton(negativeLabel) { _, _ ->
+                OneiosGunyahPrefs.pickConfEngine(a)
                 OneiosIkernelPrefs.recordKeepXnu(a)
             }
             .setOnCancelListener {
@@ -121,12 +132,20 @@ internal object OneiosIkernelPromptDialog {
     }
 
     /**
-     * If the user previously tapped "Try iKernel (Recommended)" before a runtime with `bin/ikernel` was staged,
-     * applies `OneiosConfJob.setEngine(ctx, OneiosEngine.IKERNEL)` automatically once the compatible runtime is ready.
+     * Automatically activates iKernel on iOS 27 phones when either:
+     * - the user has not explicitly picked Hosted XNU or Gunyah (iKernel is the recommended default on most phones), or
+     * - the user previously queued "Try iKernel" before a compatible runtime was staged.
      */
     fun applyPendingIfReady(a: EdgeToEdgeActivity) {
         val st = OneiosJob.state.status ?: return
-        val shouldApply = OneiosIkernelPrompt.shouldApplyPendingIkernel(
+        val gunyahSelected = OneiosGunyahPrefs.choice(a) == true
+        if (gunyahSelected) return
+        val ikernelRecommended = OneiosSystem.ikernelRecommendedOn(
+            OneiosJob.resolvedProfile(),
+            st.image?.build,
+            android.os.Build.MODEL,
+        )
+        val shouldApplyPending = OneiosIkernelPrompt.shouldApplyPendingIkernel(
             pendingIkernel = OneiosIkernelPrefs.pendingIkernel(a),
             currentEngine = st.engine,
             hasStagedRuntime = st.runtime != null,
@@ -134,8 +153,19 @@ internal object OneiosIkernelPromptDialog {
             canWrite = OneiosConfJob.canWrite(),
             sessionOpen = st.sessionOpen || st.sessionReturning,
         )
-        if (!shouldApply) return
-        OneiosIkernelPrefs.clearPending(a)
+        val shouldAutoDefault = OneiosIkernelPrompt.shouldAutoSelectDefaultIkernel(
+            ikernelRecommended = ikernelRecommended,
+            savedChoice = OneiosIkernelPrefs.savedChoice(a),
+            gunyahSelected = gunyahSelected,
+            currentEngine = st.engine,
+            hasStagedRuntime = st.runtime != null,
+            ikernelAvailable = st.ikernelReady,
+            canWrite = OneiosConfJob.canWrite(),
+            sessionOpen = st.sessionOpen || st.sessionReturning,
+        )
+        if (!shouldApplyPending && !shouldAutoDefault) return
+        OneiosIkernelPrefs.recordTryIkernel(a, appliedImmediately = true)
+        OneiosGunyahPrefs.pickConfEngine(a)
         OneiosConfJob.setEngine(a, OneiosEngine.IKERNEL)
     }
 

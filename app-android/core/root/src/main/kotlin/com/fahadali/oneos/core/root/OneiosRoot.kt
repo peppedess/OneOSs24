@@ -44,7 +44,16 @@ object OneiosRoot {
         FINISH("finish", Stdin.NONE),
         REPAIR_IKERNEL("repair-ikernel", Stdin.NONE),
         UPDATE_IKERNEL("update-ikernel", Stdin.NONE),
+
+        /** The iOS copy the 27.3 update replaced, deleted once 27.3 is installed and whole. */
+        REMOVE_OLD_IOS("remove-old-ios", Stdin.NONE),
+        GUNYAH_PREPARE("gunyah-prepare", Stdin.NONE),
+        /** The Gunyah guest, its data and what a failed setup left, deleted. The installed iOS image stays. */
+        GUNYAH_RESET("gunyah-reset", Stdin.NONE),
         IKERNEL_STORAGE("ikernel-storage", Stdin.NONE),
+
+        /** What iOS uses on the phone ([OneiosUsage]), or its old files deleted. */
+        STORAGE("storage", Stdin.NONE),
         SWITCH("switch", Stdin.NONE),
 
         /** Back to One UI: runs oneios_return.sh; nothing happens without an open session. */
@@ -167,7 +176,7 @@ object OneiosRoot {
     val SESSION_MODES: Set<String> = setOf(OneiosSystem.MODE_HOSTED, OneiosSystem.MODE_TAKEOVER)
 
     /** The switch verb's optional fourth word: the runtime engine (`xnu` or `ikernel`). */
-    val ENGINES: Set<String> = setOf(OneiosEngine.XNU.word, OneiosEngine.IKERNEL.word)
+    val ENGINES: Set<String> = setOf(OneiosEngine.XNU.word, OneiosEngine.IKERNEL.word, OneiosEngine.GUNYAH.word)
     private val HEX64 = Regex("^[0-9a-f]{64}$")
     private val WORD = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
     private val BID = Regex("^xnu-[A-Za-z0-9._-]{1,85}$")
@@ -196,7 +205,18 @@ object OneiosRoot {
             args.getOrNull(i)?.let { if (!OneiosManifests.validPath(it)) p += "${verb.word}: '${it.take(40)}' is not a plain relative path" }
         }
         when (verb) {
-            Verb.STATUS, Verb.REMOVE, Verb.RETURN, Verb.LOGS, Verb.UNTOOL, Verb.KBCLEAN, Verb.REPAIR_IKERNEL, Verb.UPDATE_IKERNEL -> need(0)
+            Verb.STATUS, Verb.REMOVE, Verb.RETURN, Verb.LOGS, Verb.UNTOOL, Verb.KBCLEAN,
+            Verb.REPAIR_IKERNEL, Verb.UPDATE_IKERNEL, Verb.REMOVE_OLD_IOS, Verb.GUNYAH_PREPARE, Verb.GUNYAH_RESET -> need(0)
+            Verb.STORAGE -> when (args.firstOrNull()) {
+                "show" -> need(1)
+                "clean" -> {
+                    if (args.size < 2) p += "storage clean takes what to delete"
+                    args.drop(1).forEach { id ->
+                        if (OneiosUsage.PLAIN.none { it.id == id }) p += "storage clean: '${id.take(40)}' cannot be deleted here"
+                    }
+                }
+                else -> p += "storage takes show or clean"
+            }
             Verb.IKERNEL_STORAGE -> {
                 need(1)
                 arg(0, Regex("show|auto|[1-9][0-9]{0,9}"), "show, auto or a positive number of GiB")
@@ -278,7 +298,7 @@ object OneiosRoot {
                 arg(0, DEC, "a versionCode")
                 args.getOrNull(1)?.let { if (it != "0" && it != "1") p += "switch: the tick is 0 or 1" }
                 args.getOrNull(2)?.let { if (it !in SESSION_MODES) p += "switch: the session mode is hosted or takeover" }
-                args.getOrNull(3)?.let { if (it !in ENGINES) p += "switch: the engine is xnu or ikernel" }
+                args.getOrNull(3)?.let { if (it !in ENGINES) p += "switch: the engine is xnu, ikernel or gunyah" }
             }
             Verb.COREFP_PLACE -> {
                 // Either the fetched folder of the stage ($STAGE/corefp-fetch) as a single argument, or 1..64
@@ -445,8 +465,24 @@ data class OneiosStatus(
      * the stage and "checking" for the last check ([partial]). Never set by [parse].
      */
     val checking: Boolean = false,
-    /** Native root identity, separate from the hosted image. "runtime" needs a newer verifier. */
+    /**
+     * Native root identity, separate from the hosted image. "runtime" needs a newer verifier; "unprepared": no native
+     * iOS yet, and the update makes it from the staged 24B156 image first.
+     */
     val nativeBuild: String? = null,
+    val nativeCompanionMissing: Boolean = false,
+    /** The iOS copy the 27.3 update replaced is still on the phone. */
+    val nativeOldCopy: Boolean = false,
+    /** Root confirmed the Gunyah device, runtime and guest files. Older status output leaves this false. */
+    val gunyahReady: Boolean = false,
+    /** The phone has /dev/gunyah. Null: the staged root script is older and did not say. */
+    val gunyahDevice: Boolean? = null,
+    /** Why the phone probe keeps Gunyah off: `firmware`, `reset` or `refused`. Null: it may try, or no probe answered. */
+    val gunyahBlocked: String? = null,
+    /** The phone and staged runtime have the components for on-device Gunyah guest preparation. */
+    val gunyahPrepareAvailable: Boolean = false,
+    /** There is a Gunyah guest, or something a failed setup left, for [OneiosRoot.Verb.GUNYAH_RESET] to delete. */
+    val gunyahFiles: Boolean = false,
 ) {
     /**
      * One UI is already back and `oneios_return.sh` is only finishing Gate C's post-unlock stability check
@@ -458,10 +494,30 @@ data class OneiosStatus(
     /** The engine change and switch verify both executables against the staged hashes. */
     val ikernelReady: Boolean get() = ikernelAvailable && ikernelGpuHostAvailable
     val canUpdateNative: Boolean
-        get() = engine == OneiosEngine.IKERNEL && ikernelReady && runtime != null && image?.build == "24B156" &&
-            !sessionOpen && !checking && (nativeBuild == "24B156" || nativeBuild == "runtime")
+        get() = engine == OneiosEngine.IKERNEL && ikernelReady && runtime != null &&
+            image?.build in setOf("24B156", "24C69") &&
+            !sessionOpen && !checking && nativeBuild in setOf("24B156", "unprepared", "runtime")
+    val needsNativeRuntime: Boolean get() = nativeBuild == "runtime" || (nativeBuild in setOf("24B156", "unprepared") && nativeCompanionMissing)
     val nativeUpdated: Boolean get() = engine == OneiosEngine.IKERNEL && nativeBuild == "24C69"
-    val bootVersion: String? get() = if (nativeUpdated) "27.3" else image?.version
+
+    /** Installed native iKernel iOS version, regardless of the currently selected engine; null if none. */
+    val nativeVersion: String?
+        get() = when (nativeBuild) {
+            "24C69" -> "27.3"
+            "24B156" -> "27.2.1"
+            else -> null
+        }
+
+    /** True when iKernel already runs iOS 27.3 (24C69) while the staged Hosted XNU image is still an older build. */
+    val hostedOlderThanNative: Boolean
+        get() = image != null && nativeBuild == "24C69" && image.build != "24C69"
+
+    /** True when the staged Hosted XNU image is already iOS 27.3 (24C69) while iKernel still holds 24B156. */
+    val nativeOlderThanHosted: Boolean
+        get() = image?.build == "24C69" && nativeBuild == "24B156"
+
+    val bootVersion: String?
+        get() = if (engine == OneiosEngine.IKERNEL && nativeVersion != null) nativeVersion else image?.version
 
     data class Runtime(val version: String, val sessionAbi: String, val xnuhost: String, val imageFormats: String, val placeholder: Boolean = false)
 
@@ -483,7 +539,11 @@ data class OneiosStatus(
     companion object {
         fun parse(results: List<String>): OneiosStatus {
             val native = results.singleOrNull { it.startsWith("native ") }?.removePrefix("native ")
-            var s = OneiosStatus(nativeBuild = native?.takeIf { it in setOf("24B156", "24C69", "runtime") })
+            var s = OneiosStatus(
+                nativeBuild = native?.takeIf { it in setOf("24B156", "24C69", "unprepared", "runtime") },
+                nativeCompanionMissing = "native-companion missing" in results,
+                nativeOldCopy = "native-old 1" in results,
+            )
             for (line in results) {
                 val w = line.trim().split(' ')
                 val rest = { n: Int -> w.drop(n).joinToString(" ").takeIf { it.isNotBlank() } }
@@ -506,6 +566,11 @@ data class OneiosStatus(
                     "rtkb" -> if (w.size >= 3 && Regex("^[0-9A-Z]{3,20}$").matches(w[1]) && Regex("^[0-9a-f]{64}$").matches(w[2])) {
                         s = s.copy(runtimeKbs = s.runtimeKbs + (w[1] to OneiosKb(w[1], "iPhone18,2", w[2], "lib/kb/${w[1]}")))
                     }
+                    "gunyah" -> s = s.copy(gunyahReady = w.getOrNull(1) == "1")
+                    "gunyah-device" -> s = s.copy(gunyahDevice = w.getOrNull(1) == "1")
+                    "gunyah-blocked" -> s = s.copy(gunyahBlocked = w.getOrNull(1)?.takeIf { it in setOf("firmware", "reset", "refused") })
+                    "gunyah-prepare" -> s = s.copy(gunyahPrepareAvailable = w.getOrNull(1) == "1")
+                    "gunyah-files" -> s = s.copy(gunyahFiles = w.getOrNull(1) == "1")
                     "engine" -> if (w.size >= 3) s = s.copy(
                         engine = OneiosEngine.of(w[1]),
                         ikernelAvailable = w[2] == "1",

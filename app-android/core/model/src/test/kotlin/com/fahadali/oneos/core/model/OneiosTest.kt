@@ -59,7 +59,8 @@ class OneiosTest {
         assertFalse(OneiosSystem.offeredOn(profile, devices, "SM-A356B-test", "s5e8835", "a35x"))
         assertFalse(OneiosSystem.offeredOn(profile, devices, "SM-A356B", "s5e8835", "a54x"))
         assertFalse(OneiosSystem.offeredOn(profile, devices, "SM-A356B", "s5e8845", "a35x"))
-        assertFalse(OneiosSystem.takeoverOfferedOn(profile, row))
+        assertTrue(OneiosSystem.takeoverOfferedOn(profile, row))
+        assertFalse(OneiosSystem.takeoverTestedOn(profile, row))
         assertFalse(OneiosSystem.testedOn(profile, row))
         assertEquals(listOf(OneiosImageChoice.IOS_16_5_A56), OneiosImageChoice.choicesOf(profile))
         assertEquals(OneiosImageChoice.IOS_16_5_A56, OneiosImageChoice.of(profile, "24B156"))
@@ -72,8 +73,12 @@ class OneiosTest {
     @Test
     fun theS24UltraTheS25sTheS26sAndTheA56AreOfferedOnlyTheS24UltraIsTested() {
         val offered = setOf(
-            Profiles.ID_S_ULTRA_8650, Profiles.ID_S_ULTRA_8750, Profiles.ID_S_PLUS_8750, Profiles.ID_S_8750, Profiles.ID_S_8550, Profiles.ID_S_ULTRA_8850,
-            Profiles.ID_S_8850, Profiles.ID_S_8850_JP, Profiles.ID_S_9965, Profiles.ID_S_9945, Profiles.ID_A56, Profiles.ID_A55,
+            Profiles.ID_S_ULTRA_8650, Profiles.ID_S_ULTRA_8750, Profiles.ID_S_PLUS_8750, Profiles.ID_S_8750,
+            Profiles.ID_S_8550, Profiles.ID_S_PLUS_8550, Profiles.ID_S_ULTRA_8550,
+            Profiles.ID_S_ULTRA_8850, Profiles.ID_S_8850, Profiles.ID_S_8850_JP, Profiles.ID_S_9965, Profiles.ID_S_9945,
+            Profiles.ID_FLIP5, Profiles.ID_FLIP6, Profiles.ID_FLIP7,
+            Profiles.ID_FOLD5, Profiles.ID_FOLD6, Profiles.ID_FOLD7,
+            Profiles.ID_A56, Profiles.ID_A55,
         )
         for (p in Profiles.BUILT_IN) {
             assertEquals(p.id, p.id in offered, OneiosSystem.offeredOn(p))
@@ -99,12 +104,18 @@ class OneiosTest {
         assertTrue(OneiosSystem.offeredOn("SM-S936B", "pa2q", "SM8750"))
         assertTrue(OneiosSystem.offeredOn("SM-S938B", "pa3q", "SM8750"))
         assertTrue(OneiosSystem.offeredOn("SM-S931B", "pa1q", "SM8750"))
-        // The Galaxy S23 (base, OneiOS issue 111): offered on s-8550 (SM-S911/dm1q/SM8550), untested here.
+        // The Galaxy S23 family and Z Flip/Fold 5-7 have OneiOS host rows: offered, untested here (OneiOS issue #444).
         assertTrue(OneiosSystem.offeredOn("SM-S911B", "dm1q", "SM8550"))
         assertFalse(OneiosSystem.testedOn(Profiles.resolve("SM-S911B", "dm1q", "SM8550").profile))
-        // The S23+ and S23 Ultra (dm2q/dm3q) have no OneiOS host row yet: not offered.
-        assertFalse(OneiosSystem.offeredOn("SM-S916B", "dm2q", "SM8550"))
-        assertFalse(OneiosSystem.offeredOn("SM-S918B", "dm3q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-S916B", "dm2q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-S918B", "dm3q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-F946B", "q5q", "SM8550"))
+        assertFalse(OneiosSystem.testedOn(Profiles.resolve("SM-F946B", "q5q", "SM8550").profile))
+        assertTrue(OneiosSystem.offeredOn("SM-F956B", "q6q", "SM8650"))
+        assertTrue(OneiosSystem.offeredOn("SM-F966B", "q7q", "SM8750"))
+        assertTrue(OneiosSystem.offeredOn("SM-F731B", "b5q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-F741B", "b6q", "SM8650"))
+        assertTrue(OneiosSystem.offeredOn("SM-F766B", "b7s", "s5e9955"))
         // The S25 Edge has no OneiOS host row: not offered.
         assertFalse(OneiosSystem.offeredOn("SM-S937B", "psq", "SM8750"))
         // The Galaxy A56 (OneiOS issue 73): offered, with iOS 16.5; untested on an A56.
@@ -127,7 +138,8 @@ class OneiosTest {
         assertTrue(OneiosSystem.offeredOn(a55))
         assertFalse(OneiosSystem.offeredOn("SM-A556E", "a56x", "s5e8855"))
         assertFalse(OneiosSystem.testedOn(a55))
-        assertFalse(OneiosSystem.takeoverOfferedOn(a55))
+        assertTrue(OneiosSystem.takeoverOfferedOn(a55))
+        assertFalse(OneiosSystem.takeoverTestedOn(a55))
         assertEquals(Level.WARN, OneiosSystem.gate(a55, ticked = true).level)
         assertEquals(Level.OK, OneiosSystem.gate(a55, ticked = true, notThisPhoneTicked = true).level)
         assertTrue(OneiosSystem.notThisPhoneNote(a55)!!.contains("galaxy-a55"))
@@ -199,8 +211,9 @@ class OneiosTest {
             assertEquals(Level.OK, OneiosSystem.gate(p, ticked = false, notThisPhoneTicked = true).level)
         }
         assertTrue(OneiosSystem.gate(a56, ticked = true).detail.contains("iOS 16.5 (20F66)"))
-        assertFalse(OneiosSystem.offeredOn("SM-S916B", "dm2q", "SM8550"))
-        assertFalse(OneiosSystem.offeredOn("SM-S918B", "dm3q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-S916B", "dm2q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-S918B", "dm3q", "SM8550"))
+        assertTrue(OneiosSystem.offeredOn("SM-F946B", "q5q", "SM8550"))
 
         val devices = OneiosSystem.hostDevicesOf(
             """{"format":1,"devices":[{"name":"galaxy-s25-ultra","models":["SM-S938"],"socs":["SM8750"],"takeover":false,"tested":false,"note":"From devices.json note.","images":["24A446","24B156"]}]}""",
@@ -248,7 +261,7 @@ class OneiosTest {
         assertTrue(a56.needsKernelcache)
         for (p in Profiles.BUILT_IN.filter { it.id !in setOf(Profiles.ID_A55, Profiles.ID_A56, Profiles.ID_A35) } + listOf(null)) {
             val c = OneiosImageChoice.of(p)
-            assertEquals(p?.id, OneiosImageChoice.IOS_27_2, c)
+            assertEquals(p?.id, OneiosImageChoice.IOS_27_3, c)
             assertFalse(p?.id, c.needsKernelcache)
         }
         assertEquals(
@@ -259,10 +272,14 @@ class OneiosTest {
             OneiosImageChoice(OneiosTool.IPSW_PROFILE_27_2, "27.2.1", "24B156", 11_718_249_424L, 36L shl 30),
             OneiosImageChoice.IOS_27_2,
         )
-        // The request names the A56's profile; the S24 Ultra's names latest 27.2.1, while IOS_27 matches the legacy default.
+        assertEquals(
+            OneiosImageChoice(OneiosTool.IPSW_PROFILE_27_3, "27.3", "24C69", 11_921_783_934L, 36L shl 30),
+            OneiosImageChoice.IOS_27_3,
+        )
+        // The request names the A56's profile; the S24 Ultra's names latest 27.3, while IOS_27 matches the legacy default.
         val s = OneiosSystem.STAGE
         assertEquals("$s/runtime/lib/profiles/ios-16.5-a56.toml", OneiosTool.makeImageRequest(s, a56.profile).second["profile"])
-        assertEquals("$s/${OneiosTool.IPSW_PROFILE_27_2}", OneiosTool.makeImageRequest(s, OneiosImageChoice.of(Profiles.S_ULTRA_8650).profile).second["profile"])
+        assertEquals("$s/${OneiosTool.IPSW_PROFILE_27_3}", OneiosTool.makeImageRequest(s, OneiosImageChoice.of(Profiles.S_ULTRA_8650).profile).second["profile"])
         assertEquals(OneiosTool.makeImageRequest(s), OneiosTool.makeImageRequest(s, OneiosImageChoice.IOS_27.profile))
         assertEquals(
             OneiosTool.makeImageRequest(s).second - "profile",
@@ -273,19 +290,30 @@ class OneiosTest {
     }
 
     /**
-     * The Android takeover's toggle (docs/oneios.md, "Android takeover"): offered on the Galaxy S24 Ultra (every model
-     * number) and the Galaxy S26 Ultra, nowhere else; root's switch gets a third word only for it.
+     * The Android takeover's toggle (docs/oneios.md, "Android takeover"): offered on every phone since 2026-12-18.
+     * It is tested on the Galaxy S24 Ultra (every model number), the Galaxy S26 Ultra and the rows of OneiOS's host
+     * table with takeover: true; anywhere else the Switch sheet asks for the untested tick. Root's switch gets a third
+     * word only for it.
      */
     @Test
-    fun theAndroidTakeoverIsOfferedOnTheS24AndS26UltraOnly() {
+    fun theAndroidTakeoverIsOfferedEverywhereAndTestedOnSomePhones() {
         for (m in listOf("SM-S928B", "SM-S928U", "SM-S928U1", "SM-S928W", "SM-S928N", "SM-S9280")) {
             assertTrue(m, OneiosSystem.takeoverOfferedOn(Profiles.resolve(m, "e3q", "SM8650").profile))
+            assertTrue(m, OneiosSystem.takeoverTestedOn(Profiles.resolve(m, "e3q", "SM8650").profile))
         }
-        assertTrue(OneiosSystem.takeoverOfferedOn(Profiles.resolve("SM-S948B", "m3q", "SM8850").profile))
-        assertFalse(OneiosSystem.takeoverOfferedOn(Profiles.resolve("SM-S938B", "pa3q", "SM8750").profile))
-        assertFalse(OneiosSystem.takeoverOfferedOn(Profiles.resolve("SM-S931B", "pa1q", "SM8750").profile))
-        assertFalse(OneiosSystem.takeoverOfferedOn(Profiles.F8U))
-        assertFalse(OneiosSystem.takeoverOfferedOn(null))
+        assertTrue(OneiosSystem.takeoverTestedOn(Profiles.resolve("SM-S948B", "m3q", "SM8850").profile))
+        val s25u = Profiles.resolve("SM-S938B", "pa3q", "SM8750").profile
+        assertTrue(OneiosSystem.takeoverOfferedOn(s25u))
+        assertFalse(OneiosSystem.takeoverTestedOn(s25u))
+        assertTrue(OneiosSystem.takeoverTestedOn(s25u, HostDeviceRow("galaxy-s25-ultra", listOf("SM-S938B"), listOf("SM8750"), takeover = true)))
+        val fold5 = HostDeviceRow("galaxy-fold5", listOf("SM-F946B"), listOf("SM8550"), takeover = false)
+        assertTrue(OneiosSystem.takeoverOfferedOn(null, fold5))
+        assertFalse(OneiosSystem.takeoverTestedOn(null, fold5))
+        assertTrue(OneiosSystem.takeoverOfferedOn(Profiles.F8U))
+        assertFalse(OneiosSystem.takeoverTestedOn(Profiles.F8U))
+        assertTrue(OneiosSystem.takeoverOfferedOn(null))
+        assertFalse(OneiosSystem.takeoverTestedOn(null))
+        assertTrue(OneiosSystem.TAKEOVER_UNTESTED_ACK.startsWith("The Android takeover is not tested on this phone."))
         assertEquals(listOf("4100", "1"), OneiosSystem.switchArgs(4100, takeover = false))
         assertEquals(listOf("4100", "1", "takeover"), OneiosSystem.switchArgs(4100, takeover = true))
         assertEquals(listOf("4100", "1", "takeover", "ikernel"), OneiosSystem.switchArgs(4100, takeover = false, engine = OneiosEngine.IKERNEL))
@@ -296,6 +324,10 @@ class OneiosTest {
         assertEquals(OneiosEngine.IKERNEL, OneiosEngine.of("ikernel"))
         assertEquals(OneiosEngine.IKERNEL, OneiosEngine.of("  IKERNEL "))
         assertNull(OneiosEngine.parseOrNull("other"))
+        // Gunyah: hosted plus the engine word, never the Android takeover of xnuhost.
+        assertEquals(listOf("4100", "1", "hosted", "gunyah"), OneiosSystem.switchArgs(4100, takeover = false, engine = OneiosEngine.GUNYAH))
+        assertEquals(listOf("4100", "1", "hosted", "gunyah"), OneiosSystem.switchArgs(4100, takeover = true, engine = OneiosEngine.GUNYAH))
+        assertEquals(OneiosEngine.GUNYAH, OneiosEngine.of(" Gunyah "))
         assertEquals(listOf("ram", "ram-percent", "ram-session-reserve", "ram-giveback"), OneiosEngine.IKERNEL_CLEARED_RAM_KEYS)
         // The warning says what it takes, what it writes and the way back, restart as the fallback only.
         val w = OneiosSystem.TAKEOVER_WARNING
@@ -856,17 +888,19 @@ class OneiosTest {
     @Test
     fun everyIos27PhoneOffersBothBuildsTheTestedOneFirst() {
         for (p in Profiles.BUILT_IN.filter { it.id !in setOf(Profiles.ID_A55, Profiles.ID_A56, Profiles.ID_A35) } + listOf(null)) {
-            assertEquals(p?.id, listOf(OneiosImageChoice.IOS_27_2, OneiosImageChoice.IOS_27), OneiosImageChoice.choicesOf(p))
-            assertEquals(p?.id, OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(p))
+            assertEquals(p?.id, listOf(OneiosImageChoice.IOS_27_3, OneiosImageChoice.IOS_27_2, OneiosImageChoice.IOS_27), OneiosImageChoice.choicesOf(p))
+            assertEquals(p?.id, OneiosImageChoice.IOS_27_3, OneiosImageChoice.of(p))
+            assertEquals(p?.id, OneiosImageChoice.IOS_27_3, OneiosImageChoice.of(p, "24C69"))
             assertEquals(p?.id, OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(p, "24B156"))
             assertEquals(p?.id, OneiosImageChoice.IOS_27, OneiosImageChoice.of(p, "24A446"))
-            assertEquals(p?.id, OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(p, null))
-            assertEquals(p?.id, OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(p, "20F66"))
+            assertEquals(p?.id, OneiosImageChoice.IOS_27_3, OneiosImageChoice.of(p, null))
+            assertEquals(p?.id, OneiosImageChoice.IOS_27_3, OneiosImageChoice.of(p, "20F66"))
         }
         val a56 = Profiles.resolve("SM-A566B", "a56x", "s5e8855").profile
         assertEquals(listOf(OneiosImageChoice.IOS_16_5_A56), OneiosImageChoice.choicesOf(a56))
         assertEquals(OneiosImageChoice.IOS_16_5_A56, OneiosImageChoice.of(a56, "24B156"))
-        assertEquals("iOS 27.2.1 (24B156), recommended", OneiosImageChoice.IOS_27_2.label)
+        assertEquals("iOS 27.3 (24C69), recommended", OneiosImageChoice.IOS_27_3.label)
+        assertEquals("iOS 27.2.1 (24B156), older", OneiosImageChoice.IOS_27_2.label)
         assertEquals("iOS 27.0.1 (24A446), older", OneiosImageChoice.IOS_27.label)
         assertEquals("iOS 16.5 (20F66)", OneiosImageChoice.IOS_16_5_A56.label)
         assertEquals(emptySet<String>(), OneiosImageChoice.NOT_BOOTED)
@@ -877,9 +911,12 @@ class OneiosTest {
         assertEquals("10.91", "%.2f".format(java.util.Locale.ROOT, r.downloadBytes / (1L shl 30).toDouble()))
         // The room said before it starts: need_gib and the same 4 GiB beside it as 24A446's (30 + 4).
         assertEquals((32L + 4) shl 30, r.roomBytes)
+        assertEquals((32L + 4) shl 30, OneiosImageChoice.IOS_27_3.roomBytes)
         assertEquals((30L + 4) shl 30, OneiosImageChoice.IOS_27.roomBytes)
         assertFalse(r.needsKernelcache)
+        assertFalse(OneiosImageChoice.IOS_27_3.needsKernelcache)
         assertFalse(r.usesDefaultKernel)
+        assertFalse(OneiosImageChoice.IOS_27_3.usesDefaultKernel)
         assertTrue(OneiosImageChoice.IOS_27.usesDefaultKernel)
         assertTrue(OneiosImageChoice.IOS_16_5_A56.usesDefaultKernel)
     }
@@ -899,6 +936,9 @@ class OneiosTest {
         assertEquals("24B156", OneiosImageChoice.kernelBuildOf("24B156"))
         assertEquals(OneiosTool.IPSW_PROFILE, OneiosImageChoice.ipswProfileOf("24A446"))
         assertEquals("runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml", OneiosImageChoice.ipswProfileOf("24B156"))
+        assertEquals("runtime/lib/profiles/ios-27.3-iPhone18-2.toml", OneiosImageChoice.ipswProfileOf("24C69"))
+        assertEquals("iOS 27.3 (24C69)", OneiosImageChoice.ofBuild("24C69")?.title)
+        assertEquals("kb-24C69", OneiosImageChoice.kbDirOf("24C69"))
         assertNull(OneiosImageChoice.ipswProfileOf("20F66"))
         val s = OneiosSystem.STAGE
         // 24A446: byte for byte the requests of before.
@@ -1109,5 +1149,52 @@ class OneiosTest {
         for (bad in listOf("", "{", "{\"a\":}", "{\"a\":1,}", "[1,]", "{\"a\":1} x", "{'a':1}", "\"abc", "01x", "{\"a\":1,\"a\":2}", "[" .repeat(100))) {
             assertTrue(bad, runCatching { JsonRead.parse(bad) }.isFailure)
         }
+    }
+
+    @Test
+    fun gunyahIsNeverDefaultAndIkernelIsRecommendedOnSupportedIos27Phones() {
+        for (m in listOf("SM-S931B", "SM-S931U", "sm-s931n")) assertTrue(m, OneiosSystem.gunyahTestedOn(m))
+        for (m in listOf("SM-S938B", "SM-S936B", "SM-S928B", "SM-S948B", "SM-A556B", "", null)) assertFalse("$m", OneiosSystem.gunyahTestedOn(m))
+        // Gunyah is very experimental and buggy: disclaimer is shown once on every phone, including Galaxy S25.
+        for (m in listOf("SM-S931B", "SM-S938B", "SM-S948B", "SM-S928B", "Pixel 9", "", null)) {
+            assertTrue("$m", OneiosSystem.gunyahNeedsDisclaimer(m, accepted = false))
+            assertFalse("$m", OneiosSystem.gunyahNeedsDisclaimer(m, accepted = true))
+        }
+        // Gunyah is NEVER auto-selected by default on any phone (even Galaxy S25 with gunyahReady=true).
+        assertEquals(OneiosEngine.XNU, OneiosSystem.engineFor("SM-S931B", OneiosEngine.XNU, null))
+        assertEquals(OneiosEngine.IKERNEL, OneiosSystem.engineFor("SM-S931B", OneiosEngine.IKERNEL, null, gunyahReady = false))
+        assertEquals(OneiosEngine.XNU, OneiosSystem.engineFor("SM-S931B", OneiosEngine.XNU, null, gunyahReady = true))
+        assertEquals(OneiosEngine.IKERNEL, OneiosSystem.engineFor("SM-S931B", OneiosEngine.IKERNEL, null, gunyahReady = true))
+        assertEquals(OneiosEngine.XNU, OneiosSystem.engineFor("SM-S938B", OneiosEngine.XNU, null, gunyahReady = true))
+        assertEquals(OneiosEngine.IKERNEL, OneiosSystem.engineFor("SM-S928B", OneiosEngine.IKERNEL, null))
+        assertEquals(OneiosEngine.IKERNEL, OneiosSystem.engineFor("SM-S948B", OneiosEngine.IKERNEL, null, gunyahReady = true))
+        // Explicit user opt-in still selects Gunyah, and explicit non-Gunyah pick keeps confEngine.
+        assertEquals(OneiosEngine.GUNYAH, OneiosSystem.engineFor("SM-S938B", OneiosEngine.XNU, true))
+        assertEquals(OneiosEngine.GUNYAH, OneiosSystem.engineFor("SM-S931B", OneiosEngine.IKERNEL, true, gunyahReady = true))
+        assertEquals(OneiosEngine.IKERNEL, OneiosSystem.engineFor("SM-S931B", OneiosEngine.IKERNEL, false, gunyahReady = true))
+        // Gunyah is never written to xnuhost.conf: the conf keeps hosted XNU.
+        assertEquals(OneiosConf.enginePlan(OneiosEngine.XNU), OneiosConf.enginePlan(OneiosEngine.GUNYAH))
+        assertEquals("a=1\n", OneiosConf.applyEngine("a=1\nengine=ikernel\n", OneiosEngine.GUNYAH))
+
+        // iKernel is recommended on iOS 27 devices (S24U, S25/S25+/S25U, S26/S26U, S23, Fold5) and not on hosted-only devices.
+        for (id in listOf(
+            Profiles.ID_S_ULTRA_8650,
+            Profiles.ID_S_ULTRA_8750,
+            Profiles.ID_S_PLUS_8750,
+            Profiles.ID_S_8750,
+            Profiles.ID_S_ULTRA_8850,
+            Profiles.ID_S_8850,
+            Profiles.ID_S_8550,
+        )) {
+            val p = Profiles.BUILT_IN.first { it.id == id }
+            assertTrue("$id should recommend iKernel", OneiosSystem.ikernelRecommendedOn(p, "24C69"))
+        }
+        assertTrue(OneiosSystem.ikernelRecommendedOn(null, "24C69", "SM-F946B"))
+        for (id in listOf(Profiles.ID_A35, Profiles.ID_A55, Profiles.ID_A56)) {
+            val p = Profiles.BUILT_IN.first { it.id == id }
+            assertFalse("$id is hosted-only", OneiosSystem.ikernelRecommendedOn(p))
+        }
+        assertFalse(OneiosSystem.ikernelRecommendedOn(null, "20F66", "SM-S928B"))
+        assertFalse(OneiosSystem.ikernelRecommendedOn(null, "24C69", "SM-S906B"))
     }
 }

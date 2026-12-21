@@ -1951,6 +1951,19 @@ class OneiosScriptTest {
         assertEquals("app", app.readText())
         assertNull(status("bad").nativeBuild)
         assertTrue(status().canUpdateNative)
+        assertTrue(status().needsNativeRuntime)
+        val kit = File(f.stage, "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app").apply { mkdirs() }
+        val sums = File(f.stage, "runtime.sha256")
+        val parts = listOf("OneiOS", "Info.plist", "AppIcon60x60-2x.png", "AppIcon60x60-3x.png")
+        for (name in parts) {
+            val part = File(kit, name).apply { writeText("fixture") }
+            assertTrue(status().needsNativeRuntime) // Missing from the recorded kit.
+            sums.appendText("${Hashes.sha256(part)}  lib/guest/ikernel/24B156/Applications/OneiOS.app/$name\n")
+        }
+        assertFalse(status().needsNativeRuntime)
+        File(kit, parts.last()).writeText("")
+        assertTrue(status().needsNativeRuntime)
+        File(kit, parts.last()).writeText("fixture")
         f.control.mkdirs()
         File(f.control, "boot").writeText("boot-1\n")
         val state = File(f.control, "state")
@@ -1985,6 +1998,76 @@ class OneiosScriptTest {
         File(f.stage, "runtime/bin/oneios-tool").appendText("# tamper\n")
         assertNull(status().nativeBuild)
         assertRefused(f.verb(verb), "not the file that was staged")
+    }
+
+    @Test
+    fun aNewInstallIsPreparedBeforeItsUpdateAndTheOldCopyCanBeDeleted() = each { f ->
+        val tool = """
+            case "${'$'}2 ${'$'}3" in
+                "ikernel prepare-v54")
+                    [ "${'$'}MODE" != noroom ] || { echo "error: not enough space" >&2; exit 1; }
+                    mkdir "${'$'}5/ikernel-root"; echo 24B156 > "${'$'}5/ikernel-root/.system-volume" ;;
+                "ikernel update-v54")
+                    [ "${'$'}4" != --help ] || exit 0
+                    if [ "${'$'}6" != --check ]; then
+                        [ -f "${'$'}5/ikernel-root/.system-volume" ] || exit 1
+                        mkdir -p "${'$'}5/.v54-24C69/root"; touch "${'$'}5/selected"
+                    fi
+                    if [ -f "${'$'}5/selected" ]; then echo "iKernel: installed 24C69"
+                    else echo "iKernel: installed 24B156"; fi ;;
+                "ikernel old-v54")
+                    [ "${'$'}MODE" != old ] || exit 2
+                    [ "${'$'}4" != --help ] || exit 0
+                    [ "${'$'}4 ${'$'}6" = "--local --remove" ] || exit 91
+                    [ "${'$'}MODE" != broken ] || { echo "error: iOS 24C69 is not whole" >&2; exit 1; }
+                    rm -r "${'$'}5/.v54-24C69/root"
+                    echo "iKernel: freed about 20 GiB" >&2
+                    echo "iKernel: deleted old iOS 24B156 21474836480" ;;
+            esac
+        """.trimIndent()
+        val update = OneiosRoot.Verb.UPDATE_IKERNEL
+        val remove = OneiosRoot.Verb.REMOVE_OLD_IOS
+        assertTrue(OneiosRoot.problems(remove, listOf("/custom")).isNotEmpty())
+        runtimeWith(f, mapOf("ikernel" to "exit 0", "ikernel-gpuhost" to "exit 0", "oneios-tool" to tool))
+        assertOk(f.image())
+        File(f.stage, "config").mkdirs()
+        val conf = File(f.stage, "config/xnuhost.conf").apply { writeText("engine=xnu\n") }
+        fun status() = f.verb(OneiosRoot.Verb.STATUS).status
+        assertNull(status().nativeBuild)
+        assertFalse(status().nativeOldCopy)
+        conf.writeText("engine=ikernel\n")
+        assertNull(status().nativeBuild) // 24A446: no update from it.
+        val image = File(f.stage, "image.conf")
+        image.writeText(image.readText().replace("24A446", "24B156"))
+        assertEquals("unprepared", status().nativeBuild)
+        assertTrue(status().canUpdateNative)
+        assertRefused(f.verb(update, env = mapOf("MODE" to "noroom")), "not enough space")
+        assertEquals("unprepared", status().nativeBuild)
+        val done = f.verb(update)
+        assertOk(done)
+        assertEquals("Preparing iKernel from your iOS image…", done.reply.steps[1])
+        assertTrue(status().nativeUpdated && status().nativeOldCopy)
+        // Switching to Hosted XNU still reports the installed native 24C69 build and its old copy, and allows removing the old copy.
+        conf.writeText("engine=xnu\n")
+        assertEquals("24C69", status().nativeBuild)
+        assertTrue(status().hostedOlderThanNative)
+        assertTrue(status().nativeOldCopy)
+        assertRefused(f.verb(remove, env = mapOf("MODE" to "old")), "Update the OneiOS runtime")
+        assertRefused(f.verb(remove, env = mapOf("MODE" to "broken")), "is not whole")
+        assertTrue(status().nativeOldCopy)
+        f.control.mkdirs()
+        File(f.control, "boot").writeText("boot-1\n")
+        val state = File(f.control, "state").apply { writeText("running\n") }
+        assertRefused(f.verb(remove), "Return to One UI")
+        state.writeText("returned\n")
+        val gone = f.verb(remove)
+        assertOk(gone)
+        assertEquals(21_474_836_480L, OneiosNativeUpdate.freed(gone.reply.results))
+        assertEquals("24C69", status().nativeBuild)
+        assertFalse(status().nativeOldCopy)
+        conf.writeText("engine=ikernel\n")
+        assertTrue(status().nativeUpdated)
+        assertFalse(status().nativeOldCopy)
     }
 
     @Test
@@ -2378,11 +2461,152 @@ class OneiosScriptTest {
         assertFalse(Regex("@[A-Z]+@").containsMatchIn(text))
     }
 
+    /** The staged session script's phone probe reaches the status, and stops guest setup before its download. */
+    @Test
+    fun aPhoneTheProbeBlocksIsToldBeforeGuestSetup() = each { f ->
+        File(f.root, "dev").mkdirs()
+        File(f.root, "dev/gunyah").writeText("")
+        val probe = "#!/bin/sh\n[ \"\$1\" = --check-device ] && exit \"\${PROBE:-0}\"\nexit 2\n"
+        val files = listOf(
+            "bin/xnuhost" to ELF, "scripts/oneios_gunyah.sh" to probe.toByteArray(),
+            "bin/oneios-tool" to "#!/bin/sh\necho tool-ran\nexit 1\n".toByteArray(), "bin/oneios-gunyah" to ELF, "lib/gunyah/crosvm" to ELF,
+        )
+        assertOk(f.verb(OneiosRoot.Verb.BEGIN, listOf("runtime")))
+        assertOk(f.receive("runtime", "runtime.json", "{}".toByteArray()))
+        for ((name, body) in files) assertOk(f.receive("runtime", name, body, "0755"))
+        for (kit in listOf("loaders", "kernel-seed")) assertOk(f.receive("runtime", "lib/gunyah/$kit/manifest.json", "{}".toByteArray()))
+        assertOk(f.verb(OneiosRoot.Verb.FINISH, listOf("runtime", (files.size + 3).toString(), "0.1.0", "1", "bin/xnuhost", "1", "0", "none", "none", "none")))
+        for ((exit, word) in listOf("0" to null, "2" to null, "3" to "firmware", "4" to "reset", "5" to "refused")) {
+            val env = mapOf("PROBE" to exit)
+            val s = f.verb(OneiosRoot.Verb.STATUS, env = env).status
+            assertEquals(word, s.gunyahBlocked)
+            assertTrue(s.gunyahPrepareAvailable)
+            val setup = f.verb(OneiosRoot.Verb.GUNYAH_PREPARE, env = env)
+            val told = setup.reply.refused.orEmpty().let { "Use Hosted XNU or iKernel" in it }
+            assertEquals(setup.text, word != null, told)
+        }
+    }
+
+    /** A setup whose app is gone is ended by the next one, and a reset deletes all but the record of the last start. */
+    @Test
+    fun storageShowsEachPartOnceAndCleansOnlyOldFiles() = each { f ->
+        fun put(path: String, kib: Int) = File(f.stage, path).apply { parentFile.mkdirs() }.writeBytes(ByteArray(kib * 1024) { 1 })
+        assertOk(f.verb(OneiosRoot.Verb.BEGIN, listOf("runtime")))
+        File(f.stage, "image.conf").writeText("build=24C69\n")
+        put("image/disk.img", 400)
+        put("kb-24C69/kernelcache.macho", 20)
+        put("kb-24B156/kernelcache.macho", 50)
+        put("runtime/bin/xnuhost", 100)
+        put("data/data.img", 150)
+        put("ikernel-root/Applications/a", 300)
+        put("disks/disk0s1", 60)
+        put(".v54-24C69/firmware/141-82188-100.dmg.aea", 90)
+        put("image.new/disk.img", 200)
+        put("kernel.prev/kernel.kc", 80)
+        val guest = File(f.root, "data/local/tmp/oneos-ios").apply { mkdirs() }
+        java.nio.file.Files.createLink(File(guest, "disk.img").toPath(), File(f.stage, "image/disk.img").toPath())
+
+        val shown = f.verb(OneiosRoot.Verb.STORAGE, listOf("show"))
+        assertOk(shown)
+        val usage = OneiosUsage.parse(shown.reply.results)!!
+        fun near(part: OneiosUsage.Part, kib: Long) {
+            val got = (usage.parts[part] ?: 0L) / 1024
+            assertTrue("$part: $got KiB, not about $kib\n${shown.text}", got in kib..kib + 40)
+        }
+        near(OneiosUsage.Part.IMAGE, 420)
+        near(OneiosUsage.Part.RUNTIME, 100)
+        near(OneiosUsage.Part.HOSTED_DATA, 150)
+        near(OneiosUsage.Part.IKERNEL, 360)
+        near(OneiosUsage.Part.OLD_IOS, 90)
+        // Only small stage metadata + root script remain in OTHER.
+        near(OneiosUsage.Part.OTHER, File(f.stage, "bin/oneios_root.sh").length() / 1024)
+        near(OneiosUsage.Part.DOWNLOADS, 250)
+        near(OneiosUsage.Part.KERNEL_BACKUP, 80)
+        near(OneiosUsage.Part.GUNYAH, 0)
+        assertTrue(usage.freeBytes > 0)
+
+        // Default engine is xnu: hosted-data cannot be deleted, ikernel can.
+        assertRefused(f.verb(OneiosRoot.Verb.STORAGE, listOf("clean", "hosted-data")), "Hosted XNU is selected")
+        assertOk(f.verb(OneiosRoot.Verb.STORAGE, listOf("clean", "downloads")))
+        assertFalse(File(f.stage, "image.new").exists())
+        assertFalse(File(f.stage, "kb-24B156").exists())
+        assertTrue(File(f.stage, "kb-24C69/kernelcache.macho").exists())
+        assertTrue(File(f.stage, "kernel.prev/kernel.kc").exists())
+        assertOk(f.verb(OneiosRoot.Verb.STORAGE, listOf("clean", "kernel-backup")))
+        assertFalse(File(f.stage, "kernel.prev").exists())
+        assertOk(f.verb(OneiosRoot.Verb.STORAGE, listOf("clean", "ikernel")))
+        assertFalse(File(f.stage, "ikernel-root").exists())
+        assertFalse(File(f.stage, "disks").exists())
+        // With ikernel-root gone, remove-old-ios also cleans leftover .v54-* firmware archives.
+        assertOk(f.verb(OneiosRoot.Verb.REMOVE_OLD_IOS))
+        assertFalse(File(f.stage, ".v54-24C69").exists())
+        // On engine=ikernel: ikernel is protected, hosted-data can be deleted.
+        File(f.stage, "config").mkdirs()
+        File(f.stage, "config/xnuhost.conf").writeText("engine=ikernel\n")
+        put("ikernel-root/Applications/b", 40)
+        assertRefused(f.verb(OneiosRoot.Verb.STORAGE, listOf("clean", "ikernel")), "iKernel is selected")
+        assertOk(f.verb(OneiosRoot.Verb.STORAGE, listOf("clean", "hosted-data")))
+        assertFalse(File(f.stage, "data").exists())
+        for (kept in listOf("image/disk.img", "runtime/bin/xnuhost", "ikernel-root/Applications/b")) assertTrue(kept, File(f.stage, kept).exists())
+        assertTrue(File(guest, "disk.img").exists())
+    }
+
+    @Test
+    fun aLeftoverGunyahSetupIsEndedAndReset() = each { f ->
+        assumeTrue(File("/proc/self/stat").exists())
+        File(f.root, "dev").mkdirs()
+        File(f.root, "dev/gunyah").writeText("")
+        val tool = "#!/bin/sh\n[ -z \"\$HANG\" ] || { echo up; while :; do sleep 1; done; }\n" +
+            "echo 'gunyah prepare failed: ran again'\nexit 1\n"
+        val files = listOf(
+            "bin/xnuhost" to ELF, "scripts/oneios_gunyah.sh" to "#!/bin/sh\nexit 0\n".toByteArray(),
+            "bin/oneios-tool" to tool.toByteArray(), "bin/oneios-gunyah" to ELF, "lib/gunyah/crosvm" to ELF,
+        )
+        val kit = listOf(
+            "lib/gunyah/loaders/manifest.json", "lib/gunyah/kernel-seed/manifest.json", "lib/profiles/ios-27.0.1-iPhone18-2.toml",
+            "kernel/24A446/xnu.macho.build.json", "kernel/24A446/gpuaddon", "kernel/24A446/gpuaddon.cdhashes",
+        )
+        assertOk(f.verb(OneiosRoot.Verb.BEGIN, listOf("runtime")))
+        assertOk(f.receive("runtime", "runtime.json", "{}".toByteArray()))
+        for ((name, body) in files) assertOk(f.receive("runtime", name, body, "0755"))
+        for (name in kit) assertOk(f.receive("runtime", name, "{}".toByteArray()))
+        assertOk(f.verb(OneiosRoot.Verb.FINISH, listOf("runtime", (files.size + kit.size + 1).toString(), "0.1.0", "1", "bin/xnuhost", "1", "0", "none", "none", "none")))
+        fun hang(): Process {
+            val cmd = listOf(File(f.stage, "runtime/bin/oneios-tool").path, "build", "gunyah", "prepare", "--runtime", "x")
+            val old = ProcessBuilder(cmd).also { it.environment()["HANG"] = "1" }.start()
+            assertEquals("up", old.inputStream.bufferedReader().readLine())
+            return old
+        }
+        assertFalse(f.verb(OneiosRoot.Verb.STATUS).status.gunyahFiles)
+
+        var old = hang()
+        val again = f.verb(OneiosRoot.Verb.GUNYAH_PREPARE)
+        assertTrue(again.text, "Stopping an earlier Gunyah setup…" in again.reply.steps)
+        assertRefused(again, "ran again")
+        assertTrue(old.waitFor(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        val guest = File(f.root, "data/local/tmp/oneos-ios").apply { mkdirs() }
+        val work = File(f.root, "data/local/tmp/.oneos-ios.prepare/ipsw").apply { mkdirs() }
+        val image = File(f.root, "installed.img").apply { writeText("iOS") }
+        java.nio.file.Files.createLink(File(guest, "os.img").toPath(), image.toPath())
+        File(guest, "logs").mkdirs()
+        File(guest, "data.img").writeText("data")
+        File(guest, ".gunyah-start").writeText("reset\n")
+        assertTrue(f.verb(OneiosRoot.Verb.STATUS).status.gunyahFiles)
+        old = hang()
+        assertOk(f.verb(OneiosRoot.Verb.GUNYAH_RESET))
+        assertTrue(old.waitFor(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(listOf(".gunyah-start"), guest.list()!!.toList())
+        assertFalse(work.parentFile.exists())
+        assertEquals("iOS", image.readText())
+        assertFalse(f.verb(OneiosRoot.Verb.STATUS).status.gunyahFiles)
+    }
+
     @Test
     fun statusLinesParse() {
         val s = OneiosStatus.parse(
             listOf(
-                "stage present", "runtime 0.1.0 1 bin/xnuhost 1,2", "image 1 27.0.1 24A446 12345", "engine ikernel 1 1", "session open running",
+                "stage present", "runtime 0.1.0 1 bin/xnuhost 1,2", "image 1 27.0.1 24A446 12345", "engine ikernel 1 1", "gunyah-device 1", "gunyah-blocked reset", "session open running",
                 "outcome failsafe 1700000000 processes still in the session's namespace: 12", "ready 0 an iOS session of this boot is still open (running)",
             ),
         )
@@ -2390,6 +2614,9 @@ class OneiosScriptTest {
         assertEquals("1,2", s.runtime?.imageFormats)
         assertEquals(12345L, s.image?.bytes)
         assertEquals(OneiosEngine.IKERNEL, s.engine)
+        assertEquals(true, s.gunyahDevice)
+        assertEquals("reset", s.gunyahBlocked)
+        assertEquals(null, OneiosStatus.parse(listOf("gunyah-blocked later")).gunyahBlocked)
         assertTrue(s.ikernelAvailable)
         assertTrue(s.ikernelGpuHostAvailable)
         assertTrue(s.sessionOpen)
@@ -2397,6 +2624,8 @@ class OneiosScriptTest {
         assertEquals("processes still in the session's namespace: 12", s.lastReturnDetail)
         assertEquals("an iOS session of this boot is still open (running)", s.notReady)
         val none = OneiosStatus.parse(listOf("stage present", "runtime none", "image none", "session none never", "outcome none", "ready 1"))
+        assertEquals(null, none.gunyahDevice)
+        assertEquals(null, none.gunyahBlocked)
         assertEquals(null, none.runtime)
         assertEquals(null, none.image)
         assertTrue(none.ready)
@@ -2818,11 +3047,15 @@ class OneiosScriptTest {
         File(f.stage, "return.log").writeBytes("10:15:02 === Return to One UI (app), session state 'running', boot b ===\n".toByteArray() +
             ("y".repeat(900) + "\n").toByteArray() + byteArrayOf(0xff.toByte(), 0xfe.toByte(), '\n'.code.toByte()) + "10:15:40 One UI restored in place (Enforcing).".toByteArray())
         File(f.stage, "control/display.log").writeText("oneios-display: connected\n")
+        val gunyah = File(f.root, "data/local/tmp/oneos-ios/logs").apply { mkdirs() }
+        File(gunyah, "kms-session.log").writeText("==> Starting crosvm\n")
+        File(gunyah, "crosvm.log").writeText("kms: no scanout\n")
         val before = snapshot(f)
 
         val list = logList(f)
+        assertEquals(listOf("kms: no scanout"), logChunk(f, "gunyah-crosvm").lines)
         assertFalse(list.sessionOpen)
-        assertEquals(listOf("session") + (7 downTo 3).map { "xnuhost-170000000$it" } + listOf("switch", "return", "display"), list.files.map { it.id })
+        assertEquals(listOf("session") + (7 downTo 3).map { "xnuhost-170000000$it" } + listOf("switch", "return", "display", "gunyah-session", "gunyah-crosvm"), list.files.map { it.id })
         val row = list.files.first()
         assertEquals(session.length.toLong(), row.bytes)
         assertEquals(File(f.stage, "session/xnuhost.log").lastModified() / 1000, row.modified)
@@ -2952,6 +3185,8 @@ class OneiosScriptTest {
         // The app's paths are the script's.
         val text = rootScript.readText()
         for (id in listOf("session") + OneiosLogs.OTHERS) assertTrue(id, text.contains("        $id) F=\"\$STAGE/${OneiosLogs.path(id)}\" ;;\n"))
+        for ((id, file) in OneiosLogs.GUNYAH) assertTrue(id, text.contains("        $id) F=\"\$T/data/local/tmp/oneos-ios/logs/$file\" ;;\n"))
+        assertTrue(text.contains("for id in ${OneiosLogs.GUNYAH.keys.joinToString(" ")}; do"))
         assertTrue(text.contains("F=\"\$STAGE/logs/\$1.log\" ;;"))
         assertEquals("logs/xnuhost-17.log", OneiosLogs.path("xnuhost-17"))
         assertTrue(text.contains(">>\"\$STAGE/switch.log\"") && text.contains(">>\"\$STAGE/return.log\""))

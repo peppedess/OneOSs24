@@ -9,7 +9,7 @@
 # Arguments are fixed words, decimal numbers, lowercase hex and plain relative
 # paths only.
 #
-#   status                      read only: what is staged, the session, whether
+#   status                      read only: what is staged, Gunyah readiness, the session, whether
 #                               a switch would start (oneios_switch.sh --check, quick: by the
 #                               files' ids, nothing hashed; the switch hashes)
 #   begin <runtime|image>       start staging one of them into <kind>.new
@@ -88,16 +88,32 @@
 #     Restore supported cache files with the verified runtime tool, then verify; never start a session.
 #   update-ikernel
 #     Download, migrate and verify native iOS 27.3. Switching is a separate user action.
+#     With no native iOS yet, it first makes the 24B156 one from the staged image.
+#   remove-old-ios
+#     Delete the iOS copy the 27.3 update replaced, once 27.3 is installed and whole (or unused .v54-* leftovers when
+#     no native iKernel root is installed). Works on any selected engine while iOS is stopped.
+#   gunyah-prepare
+#     Assemble the Gunyah guest over the installed iOS image, with the staged runtime's verified kit. Ends a setup that
+#     still runs without its app.
+#   gunyah-reset
+#     Delete the Gunyah guest, its iOS data and what a failed setup left. The installed iOS image stays.
 #   ikernel-storage show|auto|<GiB>
 #     Read iKernel storage or change the shared capacity while iOS is stopped.
-#   switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel]
+#   storage show
+#     Read only: what iOS uses on the phone, one line per id (KiB), and the free space.
+#   storage clean <downloads|kernel-backup|ikernel|hosted-data>...
+#     Delete unfinished downloads and old caches, the replaced kernel backup, or unused engine data (ikernel only when
+#     Hosted XNU/Gunyah is selected; hosted-data only when iKernel/Gunyah is selected). Never deletes what is in use.
+#   switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel|gunyah]
 #                               the preflight, then the session, detached, in
 #                               init's mount namespace (ack 1 = the
 #                               experimental tick; takeover = the Android
 #                               takeover's toggle, passed to the switch as
 #                               ONEIOS_SESSION_MODE=takeover; ikernel = native
 #                               iKernel engine, forces takeover and exports
-#                               ONEIOS_ENGINE=ikernel; hosted/xnu or omitted:
+#                               ONEIOS_ENGINE=ikernel; gunyah = the Gunyah
+#                               runtime of OneiOS (by Cris), hosted, exports
+#                               ONEIOS_ENGINE=gunyah; hosted/xnu or omitted:
 #                               xnuhost.conf decides)
 #   return                      Back to One UI: runs oneios_return.sh, detached,
 #                               in init's mount namespace. With no open session
@@ -289,6 +305,47 @@ runtime_bin_present() { # <relpath>
     [ -f "$rb" ] && [ ! -L "$rb" ] && [ -x "$rb" ] && mine "$rb" || return 1
     awk -v p="$1" '$2 == p { f = 1 } END { exit !f }' "$STAGE/runtime.sha256" 2>/dev/null
 }
+# Only choose Gunyah automatically when both the runtime and the separately
+# staged guest are present. Metadata only. The runtime rechecks at switch time.
+gunyah_ready() {
+    [ -e "$T/dev/gunyah" ] || return 1
+    for gh_bin in scripts/oneios_gunyah.sh bin/oneios-gunyah lib/gunyah/crosvm; do
+        runtime_bin_present "$gh_bin" && [ -s "$STAGE/runtime/$gh_bin" ] || return 1
+    done
+    gh_stage="$T/data/local/tmp/oneos-ios"
+    for gh_file in "$STAGE/runtime/lib/gunyah/edk2-gunyah.fd" "$gh_stage/droidvm-disk.img" \
+        "$gh_stage/os.img" "$gh_stage/systemos.img" "$gh_stage/app.img" "$gh_stage/data.seed"; do
+        [ -f "$gh_file" ] && [ -s "$gh_file" ] && [ ! -L "$gh_file" ] || return 1
+    done
+    # The launcher creates the writable data volume on first boot.
+    [ ! -L "$gh_stage/data.img" ] || return 1
+    [ ! -e "$gh_stage/data.img" ] || { [ -f "$gh_stage/data.img" ] && [ -s "$gh_stage/data.img" ]; }
+}
+# Readiness here only controls whether the app offers setup. The prepare verb
+# verifies the kit manifests against the staged runtime before invoking Rust.
+# The staged session script's own phone probe (--check-device): firmware, reset or refused, or nothing when the phone may
+# try. It only reads, and starts no VM. A runtime from before the probe answers another status, which says nothing.
+gunyah_blocked() {
+    [ -e "$T/dev/gunyah" ] && runtime_bin_present scripts/oneios_gunyah.sh || return 0
+    gh_why=$(ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$T/data/local/tmp/oneos-ios" \
+        ONEIOS_GUNYAH_CONF="$STAGE/config/xnuhost.conf" sh "$STAGE/runtime/scripts/oneios_gunyah.sh" --check-device 2>&1 </dev/null)
+    case $? in 3) echo firmware ;; 4) echo reset ;; 5) echo refused ;; esac
+}
+gunyah_kit_present() {
+    [ -e "$T/dev/gunyah" ] && runtime_bin_present bin/oneios-tool || return 1
+    for gh_bin in scripts/oneios_gunyah.sh bin/oneios-gunyah lib/gunyah/crosvm; do
+        runtime_bin_present "$gh_bin" && [ -s "$STAGE/runtime/$gh_bin" ] || return 1
+    done
+    for gh_manifest in lib/gunyah/loaders/manifest.json lib/gunyah/kernel-seed/manifest.json; do
+        [ -f "$STAGE/runtime/$gh_manifest" ] && [ -s "$STAGE/runtime/$gh_manifest" ] &&
+            mine "$STAGE/runtime/$gh_manifest" || return 1
+    done
+    awk '
+        $2 == "lib/gunyah/loaders/manifest.json" { loaders = 1 }
+        $2 == "lib/gunyah/kernel-seed/manifest.json" { seed = 1 }
+        END { exit !(loaders && seed) }
+    ' "$STAGE/runtime.sha256" 2>/dev/null
+}
 # Verify both native executables before enabling iKernel or starting a session.
 ikernel_bins_ok() {
     for ik_bin in bin/ikernel bin/ikernel-gpuhost; do
@@ -331,6 +388,24 @@ run_preflight() {
         esac
         printf '%s\n' "$_pl"
     done
+}
+
+# update-v54 --check identifies the active root, not whether this runtime
+# includes the complete OneiOS.app needed by the migration. This fast probe
+# only routes the prerequisite. update-v54 still validates hashes and content.
+native_companion_present() {
+    guest=lib/guest/ikernel/24B156/Applications/OneiOS.app
+    for part in OneiOS Info.plist AppIcon60x60-2x.png AppIcon60x60-3x.png; do
+        file="$STAGE/runtime/$guest/$part"
+        [ -f "$file" ] && [ -s "$file" ] && mine "$file" || return 1
+    done
+    awk -v p="$guest/" '
+        $2 == p "OneiOS" { code=1 }
+        $2 == p "Info.plist" { plist=1 }
+        $2 == p "AppIcon60x60-2x.png" { x2=1 }
+        $2 == p "AppIcon60x60-3x.png" { x3=1 }
+        END { exit !(code && plist && x2 && x3) }
+    ' "$STAGE/runtime.sha256" 2>/dev/null
 }
 
 do_status() {
@@ -425,19 +500,44 @@ do_status() {
     runtime_bin_present bin/ikernel-gpuhost && ik_gpu=1
     ik_engine=$(conf_engine_read)
     say "@@RESULT engine $ik_engine $ik_has $ik_gpu"
+    if gunyah_ready; then say "@@RESULT gunyah 1"; else say "@@RESULT gunyah 0"; fi
+    if [ -e "$T/dev/gunyah" ]; then say "@@RESULT gunyah-device 1"; else say "@@RESULT gunyah-device 0"; fi
+    gh_block=$(gunyah_blocked)
+    [ -z "$gh_block" ] || say "@@RESULT gunyah-blocked $gh_block"
+    if gunyah_kit_present; then say "@@RESULT gunyah-prepare 1"; else say "@@RESULT gunyah-prepare 0"; fi
+    if gunyah_leftovers; then say "@@RESULT gunyah-files 1"; fi
     st=$(cat "$STAGE/control/state" 2>/dev/null)
     if session_open; then say "@@RESULT session open ${st:-running}"; else say "@@RESULT session none ${st:-never}"; fi
-    if [ "$ik_engine:$ik_has:$ik_gpu" = ikernel:1:1 ] && ! session_open &&
-        mine "$STAGE/ikernel-root" && [ -f "$STAGE/ikernel-root/.system-volume" ] &&
+    if ! session_open && mine "$STAGE/ikernel-root" && [ -f "$STAGE/ikernel-root/.system-volume" ] &&
         mine "$STAGE/runtime/bin" && (tool_check) >/dev/null 2>&1; then
-        # The hosted manifest stays on 24B156 even after a native update.
+        # Report the installed native iKernel build on every engine so the app can show version mismatches
+        # and offer deleting replaced iOS copies even while Hosted XNU or Gunyah is selected.
         if native=$("$TOOL_BIN" phone ikernel update-v54 --local "$STAGE" --check </dev/null 2>/dev/null); then
             case "$native" in
-                "iKernel: installed 24B156") say "@@RESULT native 24B156" ;;
-                "iKernel: installed 24C69") say "@@RESULT native 24C69" ;;
+                "iKernel: installed 24B156")
+                    say "@@RESULT native 24B156"
+                    native_companion_present || say "@@RESULT native-companion missing" ;;
+                "iKernel: installed 24C69")
+                    say "@@RESULT native 24C69"
+                    # Any replaced copy or leftover upgrade transfers kept beside the active 27.3 root.
+                    [ -z "$(old_ios_paths)" ] || say "@@RESULT native-old 1" ;;
             esac
-        elif ! "$TOOL_BIN" phone ikernel update-v54 --help </dev/null >/dev/null 2>&1; then
+        elif [ "$ik_engine:$ik_has:$ik_gpu" = ikernel:1:1 ] &&
+            ! "$TOOL_BIN" phone ikernel update-v54 --help </dev/null >/dev/null 2>&1; then
             say "@@RESULT native runtime"
+        fi
+    elif ! session_open && [ ! -e "$STAGE/ikernel-root" ]; then
+        [ -z "$(old_ios_paths)" ] || say "@@RESULT native-old 1"
+        if [ "$ik_engine:$ik_has:$ik_gpu" = ikernel:1:1 ] &&
+            mine "$STAGE/image" && mine "$STAGE/image.conf" && [ "$(conf "$STAGE/image.conf" build)" = 24B156 ] &&
+            mine "$STAGE/runtime/bin" && (tool_check) >/dev/null 2>&1; then
+            # A 24B156 image with no native root yet: update-ikernel prepares 24B156 first, then updates to 27.3.
+            if "$TOOL_BIN" phone ikernel update-v54 --help </dev/null >/dev/null 2>&1; then
+                say "@@RESULT native unprepared"
+                native_companion_present || say "@@RESULT native-companion missing"
+            else
+                say "@@RESULT native runtime"
+            fi
         fi
     fi
     o=$(head -n 1 "$STAGE/return.outcome" 2>/dev/null | cut -c1-200)
@@ -1929,8 +2029,18 @@ do_update_ikernel() {
     tool_check
     ikernel_bins_ok
     image_check
-    mine "$STAGE/image" && mine "$STAGE/image.conf" && [ "$(conf "$STAGE/image.conf" build)" = 24B156 ] ||
-        refuse "The iOS 27.3 update needs the original 24B156 image."
+    ib=$(conf "$STAGE/image.conf" build 2>/dev/null)
+    mine "$STAGE/image" && mine "$STAGE/image.conf" && { [ "$ib" = 24B156 ] || [ "$ib" = 24C69 ]; } ||
+        refuse "The iOS 27.3 update needs an iPhone18,2 24B156 or 24C69 image."
+
+    if [ ! -e "$STAGE/ikernel-root" ]; then
+        say "@@STEP Preparing iKernel from your iOS image…"
+        report=$("$TOOL_BIN" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1) || {
+            reason=$(ikernel_reason "$report")
+            printf '@@REFUSED iOS update failed. %s\n' "${reason:-Check the runtime and try again.}"
+            exit "$EXIT_REFUSED"
+        }
+    fi
 
     # Keep the tool's exit status through the progress pipe. Never relay raw
     # tool output as a protocol line, even on download or validation failure.
@@ -1951,6 +2061,49 @@ exit=0" ]; then
     say "@@OK update-ikernel"
 }
 
+do_remove_old_ios() {
+    [ $# -eq 0 ] || usage "remove-old-ios"
+    stage_ok
+    session_open && refuse "Return to One UI before deleting the old iOS copy."
+    require_unmounted_stage
+    if [ ! -e "$STAGE/ikernel-root" ] && [ ! -L "$STAGE/ikernel-root" ]; then
+        old_list=$(old_ios_paths)
+        if [ -z "$old_list" ]; then
+            say "@@RESULT native-old-freed 0"
+            say "@@OK remove-old-ios"
+            return 0
+        fi
+        say "@@STEP Deleting leftover old iOS files…"
+        old_kib=$(du -sk $old_list 2>/dev/null | awk '{ s += $1 } END { printf "%.0f", s + 0 }')
+        for p in $old_list; do
+            rm -rf "$p" || die "could not delete ${p##*/}"
+        done
+        old_bytes=$(awk -v k="$old_kib" 'BEGIN { printf "%.0f", k * 1024 }')
+        say "@@RESULT native-old-freed $old_bytes"
+        say "@@OK remove-old-ios"
+        return 0
+    fi
+    mine "$STAGE/runtime/bin" && runtime_bin_present bin/oneios-tool ||
+        refuse "Update the OneiOS runtime first."
+    tool_check
+    "$TOOL_BIN" phone ikernel old-v54 --help </dev/null >/dev/null 2>&1 ||
+        refuse "Update the OneiOS runtime to delete the old iOS copy."
+    say "@@STEP Checking iOS 27.3, then deleting the old copy…"
+    old_log=$("$TOOL_BIN" phone ikernel old-v54 --local "$STAGE" --remove </dev/null 2>&1) || {
+        reason=$(ikernel_reason "$old_log")
+        printf '@@REFUSED %s\n' "${reason:-The old iOS copy was not deleted.}"
+        exit "$EXIT_REFUSED"
+    }
+    case "$old_log" in
+        *"iKernel: no old iOS copy"*) say "@@RESULT native-old-freed 0" ;;
+        *)
+            old_bytes=$(printf '%s\n' "$old_log" | sed -n 's/^iKernel: deleted old iOS [0-9A-Za-z]* \([0-9][0-9]*\)$/\1/p')
+            is_dec "$old_bytes" || refuse "The old iOS copy was not deleted. Check the runtime and try again."
+            say "@@RESULT native-old-freed $old_bytes" ;;
+    esac
+    say "@@OK remove-old-ios"
+}
+
 do_repair_ikernel() {
     [ $# -eq 0 ] || usage "repair-ikernel"
     stage_ok
@@ -1963,8 +2116,9 @@ do_repair_ikernel() {
     tool_check
     ikernel_bins_ok
     image_check
-    mine "$STAGE/image" && mine "$STAGE/image.conf" && [ "$(conf "$STAGE/image.conf" build)" = 24B156 ] ||
-        refuse "iKernel repair (check): this needs the original 24B156 image"
+    ib=$(conf "$STAGE/image.conf" build 2>/dev/null)
+    mine "$STAGE/image" && mine "$STAGE/image.conf" && { [ "$ib" = 24B156 ] || [ "$ib" = 24C69 ]; } ||
+        refuse "iKernel repair (check): this needs an iPhone18,2 24B156 or 24C69 image"
 
     say "@@STEP Restoring supported firmware files…"
     repair_log=$("$TOOL_BIN" phone ikernel prepare-v54 --local "$STAGE" --repair </dev/null 2>&1) ||
@@ -1976,6 +2130,108 @@ do_repair_ikernel() {
     checked=$(printf '%s\n' "$repair_log" | sed '/^WARNING: linker: /d')
     [ "$checked" = "iKernel root ready" ] || repair_failed verify 0
     say "@@OK repair-ikernel"
+}
+
+gunyah_prepare_progress() {
+    gh_error=
+    while IFS= read -r gh_line; do
+        case "$gh_line" in
+            "gunyah prepare: "*) printf '@@STEP %s\n' "$(clean_text "${gh_line#gunyah prepare: }")" >&3 ;;
+            "gunyah prepare failed: "*) gh_error=$(clean_text "${gh_line#gunyah prepare failed: }") ;;
+            "oneios-tool build gunyah: "*) gh_error=$(clean_text "${gh_line#oneios-tool build gunyah: }") ;;
+            GUNYAH_PREPARE_EXIT=*) printf '%s\n' "$gh_line" ;;
+        esac
+    done
+    printf '%s\n' "$gh_error"
+}
+
+# A setup can outlive the app that started it: it holds the setup's lock and nobody reads it any more, so a new setup
+# would be refused until it ends. The app runs one job at a time, so any setup still running here is such a leftover.
+gunyah_end_setup() {
+    pids=$(tool_pids "build gunyah prepare")
+    [ -n "$pids" ] || return 0
+    say "@@STEP Stopping an earlier Gunyah setup…"
+    end_tool_pids "$pids"
+}
+
+# Deletes the guest, its iOS data and what a failed setup left. The record of the last start stays (.gunyah-start: the
+# session script reads it to keep a phone that reset or refused from trying again).
+do_gunyah_reset() {
+    [ $# -eq 0 ] || usage "gunyah-reset"
+    stage_ok
+    session_open && refuse "an iOS session is running: return to One UI first"
+    gh_dir="$T/data/local/tmp/oneos-ios"
+    gh_work="$T/data/local/tmp/.oneos-ios.prepare"
+    for m in "$T/proc/1/mountinfo" "$T/proc/self/mountinfo"; do
+        [ -r "$m" ] || refuse "could not read $m"
+        mounted=$(awk -v a="${gh_dir#$T}" -v b="${gh_work#$T}" '
+            $5 == a || $5 == b || index($5, a "/") == 1 || index($5, b "/") == 1 { print "mounted"; exit }' "$m") ||
+            refuse "could not read $m"
+        [ -z "$mounted" ] || refuse "something is mounted in the Gunyah guest: restart the phone first"
+    done
+    gunyah_end_setup
+    say "@@STEP Deleting the Gunyah guest…"
+    # A link is removed, never followed.
+    rm -rf "$gh_work" || die "could not delete $gh_work"
+    if [ -d "$gh_dir" ] && [ ! -L "$gh_dir" ]; then
+        for gh_file in "$gh_dir"/* "$gh_dir"/.[!.]*; do
+            case "${gh_file##*/}" in .gunyah-start) continue ;; esac
+            rm -rf "$gh_file" || die "could not delete $gh_file"
+        done
+        rmdir "$gh_dir" 2>/dev/null
+    else
+        rm -f "$gh_dir" || die "could not delete $gh_dir"
+    fi
+    say "@@OK gunyah-reset"
+}
+
+# Something a reset would delete.
+gunyah_leftovers() {
+    [ -e "$T/data/local/tmp/.oneos-ios.prepare" ] && return 0
+    for gh_file in "$T/data/local/tmp/oneos-ios"/*; do [ -e "$gh_file" ] && return 0; done
+    return 1
+}
+
+do_gunyah_prepare() {
+    [ $# -eq 0 ] || usage "gunyah-prepare"
+    stage_ok
+    session_open && refuse "an iOS session is running: return to One UI first"
+    require_unmounted_stage
+    gunyah_kit_present || refuse "Gunyah setup needs /dev/gunyah and a runtime with the guest setup kit."
+    # Before the download of several gigabytes: a phone that cannot run the guest is told now.
+    case "$(gunyah_blocked)" in
+        firmware) refuse "this phone's locked firmware refuses Gunyah VMs. Use Hosted XNU or iKernel." ;;
+        reset) refuse "the phone restarted during its last Gunyah start. Use Hosted XNU or iKernel, or set gunyah-force=1 to try again." ;;
+        refused) refuse "this phone's firmware refused the last Gunyah VM. Use Hosted XNU or iKernel, or set gunyah-force=1 to try again." ;;
+    esac
+    gunyah_end_setup
+    say "@@STEP Verifying the staged Gunyah setup kit…"
+    tool_check
+    gh_kernel=kernel
+    [ ! -f "$STAGE/runtime/kernel/24A446/xnu.macho.build.json" ] || gh_kernel=kernel/24A446
+    for gh_input in lib/gunyah/loaders/manifest.json lib/gunyah/kernel-seed/manifest.json \
+        lib/profiles/ios-27.0.1-iPhone18-2.toml "$gh_kernel/xnu.macho.build.json" \
+        "$gh_kernel/gpuaddon" "$gh_kernel/gpuaddon.cdhashes"; do
+        gh_file="$STAGE/runtime/$gh_input"
+        gh_want=$(awk -v p="$gh_input" '$2 == p { print $1 }' "$STAGE/runtime.sha256")
+        [ -f "$gh_file" ] && [ ! -L "$gh_file" ] && mine "$gh_file" &&
+            is_hex64 "$gh_want" && [ "$(sha "$gh_file")" = "$gh_want" ] ||
+            refuse "Gunyah setup kit changed: stage the runtime again"
+    done
+    # Stream bounded progress lines only. Preserve the actual tool exit status.
+    exec 3>&1
+    gh_report=$({
+        "$TOOL_BIN" build gunyah prepare --runtime "$STAGE/runtime" </dev/null 2>&1
+        printf '\nGUNYAH_PREPARE_EXIT=%s\n' "$?"
+    } | gunyah_prepare_progress)
+    exec 3>&-
+    gh_exit=$(printf '%s\n' "$gh_report" | sed -n 's/^GUNYAH_PREPARE_EXIT=//p')
+    if [ "$gh_exit" != 0 ]; then
+        gh_why=$(printf '%s\n' "$gh_report" | sed '/^GUNYAH_PREPARE_EXIT=/d' | tail -n 1)
+        refuse "Gunyah setup failed. ${gh_why:-Check the runtime and try again.}"
+    fi
+    gunyah_ready || refuse "Gunyah setup finished, but the staged guest could not be verified"
+    say "@@OK gunyah-prepare"
 }
 
 do_ikernel_storage() {
@@ -2016,22 +2272,157 @@ do_ikernel_storage() {
     say "@@OK ikernel-storage"
 }
 
+# --- iOS storage ----------------------------------------------------------------
+# The active image build's kernelcache folder (kb for 24A446/20F66, kb-<BUILD> for newer builds).
+active_kb_dir() {
+    ib=$(conf "$STAGE/image.conf" build 2>/dev/null)
+    case "$ib" in
+        ''|24A446|20F66) echo "$STAGE/kb" ;;
+        *) echo "$STAGE/kb-$ib" ;;
+    esac
+}
+
+# Private .v54-* slots that hold a replaced native iOS copy or leftover upgrade archives (ignoring
+# slots that contain only the tiny firmware/profile.toml receipt kept by old-v54).
+old_ios_paths() {
+    for d in "$STAGE"/.v54-*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        has_old=0
+        for sub in "$d/root" "$d/disks" "$d/.removing-root" "$d/.removing-disks" "$d/.prepare"; do
+            [ ! -e "$sub" ] && [ ! -L "$sub" ] || { has_old=1; break; }
+        done
+        if [ "$has_old" = 0 ] && [ -d "$d/firmware" ] && [ ! -L "$d/firmware" ]; then
+            for fw in "$d/firmware"/*; do
+                [ -e "$fw" ] || [ -L "$fw" ] || continue
+                case "${fw##*/}" in profile.toml) continue ;; esac
+                has_old=1
+                break
+            done
+        fi
+        [ "$has_old" = 1 ] && echo "$d"
+    done
+}
+
+# The paths of one storage id, one a line. None has a space, and a link among them is removed, never followed.
+#   downloads       unfinished downloads/imports, old build caches (make/, inactive kb-*), interrupted repairs
+#   kernel-backup   the kernel set an update replaced (restore kernel needs it)
+#   ikernel         the native iKernel root, disks and scratch (only cleanable when another engine is selected)
+#   hosted-data     Hosted XNU's writable data volume (only cleanable when another engine is selected)
+storage_paths() { # <id>
+    case "$1" in
+        downloads)
+            act_kb=$(active_kb_dir)
+            set -- "$STAGE"/image.new "$STAGE"/image.new.sha256 "$STAGE"/image.new.ids "$STAGE"/runtime.new \
+                "$STAGE"/runtime.new.sha256 "$STAGE"/runtime.new.ids "$STAGE"/image.old-* "$STAGE"/runtime.old-* \
+                "$STAGE"/make "$STAGE"/make-kernel "$STAGE"/corefetch "$STAGE"/sapd-kit "$STAGE"/tmp-bundle \
+                "$STAGE"/.ikernel-prepare "$STAGE"/.ikernel-cryptex-repair "$STAGE"/.ikernel-launchd-repair \
+                "$STAGE".trash-*
+            for p in "$@"; do
+                if [ -e "$p" ] || [ -L "$p" ]; then echo "$p"; fi
+            done
+            for p in "$STAGE"/kb "$STAGE"/kb-*; do
+                [ -e "$p" ] || [ -L "$p" ] || continue
+                [ "$p" = "$act_kb" ] || echo "$p"
+            done
+            return 0 ;;
+        kernel-backup) set -- "$STAGE"/kernel.prev "$STAGE"/kernel.cur-* ;;
+        gunyah) set -- "$T/data/local/tmp/oneos-ios" "$T/data/local/tmp/.oneos-ios.prepare" ;;
+        image) set -- "$STAGE"/image "$(active_kb_dir)" ;;
+        runtime) set -- "$STAGE"/runtime ;;
+        hosted-data) set -- "$STAGE"/data ;;
+        ikernel) set -- "$STAGE"/ikernel-root "$STAGE"/disks "$STAGE"/ikernel-scratch "$STAGE"/.v54-exchange ;;
+        old-ios) old_ios_paths; return 0 ;;
+        *) return 0 ;;
+    esac
+    for p in "$@"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then echo "$p"; fi
+    done
+}
+
+do_storage() {
+    case "${1:-}" in
+        show) [ $# -eq 1 ] || usage "storage show" ;;
+        clean)
+            shift
+            [ $# -ge 1 ] || usage "storage clean <downloads|kernel-backup|ikernel|hosted-data>..."
+            for id in "$@"; do
+                case "$id" in downloads|kernel-backup|ikernel|hosted-data) ;; *) usage "storage clean: '$id' cannot be deleted here" ;; esac
+            done
+            storage_clean "$@"
+            return ;;
+        *) usage "storage show|clean <id>..." ;;
+    esac
+    say "@@STEP Measuring iOS storage…"
+    # One du over everything: a file linked into two places (the Gunyah guest and make/inputs use the installed image)
+    # counts once, where it comes first. What is in use comes first, so each later number is what deleting it really frees.
+    known=" $(for id in image runtime hosted-data ikernel old-ios kernel-backup downloads; do storage_paths "$id"; done | tr '\n' ' ') "
+    {
+        for id in image runtime hosted-data ikernel other gunyah old-ios kernel-backup downloads; do
+            if [ "$id" = other ]; then
+                for p in "$STAGE"/* "$STAGE"/.[!.]*; do
+                    [ -e "$p" ] || continue
+                    case "$known" in *" $p "*) ;; *) echo "other $p" ;; esac
+                done
+            else
+                storage_paths "$id" | sed "s|^|$id |"
+            fi
+        done
+    } | {
+        plan=$(cat)
+        [ -n "$plan" ] || exit 0
+        { printf '%s\n==\n' "$plan"; du -sk $(printf '%s\n' "$plan" | sed 's/^[^ ]* //') 2>/dev/null; } | awk '
+            $0 == "==" { sizes = 1; next }
+            !sizes { of[$2] = $1; if (!($1 in kb)) { kb[$1] = 0; order[++n] = $1 }; next }
+            $2 in of { kb[of[$2]] += $1 }
+            END { for (i = 1; i <= n; i++) printf "@@RESULT storage-item %s %.0f\n", order[i], kb[order[i]] }'
+    }
+    free=$(df -k "$T/data/local/tmp" 2>/dev/null | awk 'NR > 1 { v = $(NF - 2) } END { print v }')
+    if is_dec "$free"; then say "@@RESULT storage-free $free"; fi
+    say "@@OK storage"
+}
+
+storage_clean() {
+    stage_ok
+    session_open && refuse "an iOS session is running: return to One UI first"
+    require_unmounted_stage
+    [ -z "$(tool_pids "")" ] || refuse "a download or build is still running: let it finish or stop it first"
+    eng=$(conf_engine_read)
+    for id in "$@"; do
+        case "$id:$eng" in
+            ikernel:ikernel) refuse "iKernel is selected: switch to Hosted XNU before deleting the iKernel installation" ;;
+            hosted-data:xnu) refuse "Hosted XNU is selected: switch to iKernel before deleting Hosted XNU data" ;;
+        esac
+    done
+    say "@@STEP Deleting old iOS files…"
+    for id in "$@"; do
+        for p in $(storage_paths "$id"); do
+            rm -rf "$p" || die "could not delete ${p##*/}"
+        done
+    done
+    say "@@OK storage"
+}
+
 do_switch() {
-    [ $# -eq 2 ] || [ $# -eq 3 ] || [ $# -eq 4 ] || usage "switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel]"
+    [ $# -eq 2 ] || [ $# -eq 3 ] || [ $# -eq 4 ] || usage "switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel|gunyah]"
     # The Android takeover's toggle (docs/oneios.md, "Android takeover"): only takeover is passed on; hosted, or no
     # third word, passes nothing, so a session-mode= in xnuhost.conf still decides.
     SMODE=""
     case "${3:-hosted}" in hosted) ;; takeover) SMODE=takeover ;; *) usage "switch: the session mode is hosted or takeover" ;; esac
     ENG_ARG=""
     if [ $# -eq 4 ]; then
-        case "$4" in xnu|ikernel) ENG_ARG=$4 ;; *) usage "switch: the engine is xnu or ikernel" ;; esac
+        case "$4" in xnu|ikernel|gunyah) ENG_ARG=$4 ;; *) usage "switch: the engine is xnu, ikernel or gunyah" ;; esac
     fi
     is_dec "$1" || usage "switch versionCode '$1'"
     case "$2" in 1) ;; *) refuse "the experimental tick was not given" ;; esac
     stage_ok
     session_open && refuse "an iOS session is already running"
     ENGINE=""
-    if [ "$ENG_ARG" = ikernel ] || { [ -z "$ENG_ARG" ] && [ "$(conf_engine_read)" = ikernel ]; }; then
+    # Gunyah (the app's pick, never xnuhost.conf's): the Gunyah session (OneiOS runtime/scripts/oneios_gunyah.sh) stops One UI itself, so no takeover.
+    # The switch's preflight checks /dev/gunyah, the session, bin/oneios-gunyah, lib/gunyah/crosvm and the staged images.
+    if [ "$ENG_ARG" = gunyah ]; then
+        ENGINE=gunyah
+        SMODE=""
+    elif [ "$ENG_ARG" = ikernel ] || { [ -z "$ENG_ARG" ] && [ "$(conf_engine_read)" = ikernel ]; }; then
         ENGINE=ikernel
         SMODE=takeover
         ikernel_bins_ok
@@ -2643,15 +3034,15 @@ do_checkfile() {
 # ends what is left when the app could not end it (the app's own backstop, as
 # `uncheck` is for the checks). What each request may write is in its README.
 TOOL_BIN="$STAGE/runtime/bin/oneios-tool"
-tool_pids() { # the processes of the staged bin/oneios-tool serve (by their command line) and theirs
+tool_pids() { # tool_pids COMMAND: the processes of the staged bin/oneios-tool COMMAND (by their command line) and theirs
     # One grep over every command line (a fork per process would take seconds on the phone). The arguments are
-    # NUL-separated there, so the match is the path; a process is the tool's when its command line also says serve.
+    # NUL-separated there, so the match is the path; a process is the tool's when its command line also says COMMAND.
     found=
     for f in $(grep -l -F -- "$TOOL_BIN" /proc/[0-9]*/cmdline 2>/dev/null); do
         p=${f#/proc/}
         p=${p%/cmdline}
         [ "$p" = "$$" ] && continue
-        { tr '\0' ' ' < "$f"; } 2>/dev/null | grep -q -F "$TOOL_BIN serve" && found="$found $p"
+        { tr '\0' ' ' < "$f"; } 2>/dev/null | grep -q -F "$TOOL_BIN $1" && found="$found $p"
     done
     [ -n "$found" ] || return 0
     # Their children, four levels down (the parent is field 4 of /proc/PID/stat; a name with spaces sits in (...)).
@@ -2691,11 +3082,8 @@ do_tool() {
     TMPDIR="$tmp" exec nice -n 10 "$TOOL_BIN" serve --stage "$STAGE"
 }
 
-do_untool() {
-    [ $# -eq 0 ] || usage "untool"
-    stage_ok
-    pids=$(tool_pids)
-    [ -n "$pids" ] || { say "@@OK untool nothing"; return; }
+end_tool_pids() { # SIGTERM to these, then SIGKILL to what is left
+    pids=$1
     # shellcheck disable=SC2086
     kill -TERM $pids 2>/dev/null
     # Up to 2 s for them to go (only the processes found: no second scan of /proc), then SIGKILL.
@@ -2709,6 +3097,14 @@ do_untool() {
     done
     # shellcheck disable=SC2086
     [ -z "$left" ] || kill -KILL $left 2>/dev/null
+}
+
+do_untool() {
+    [ $# -eq 0 ] || usage "untool"
+    stage_ok
+    pids=$(tool_pids serve)
+    [ -n "$pids" ] || { say "@@OK untool nothing"; return; }
+    end_tool_pids "$pids"
     say "@@OK untool $(echo $pids | wc -w | tr -d ' ')"
 }
 
@@ -2729,6 +3125,10 @@ log_path() { # <id>: F, that log's file
         return) F="$STAGE/return.log" ;;
         display) F="$STAGE/control/display.log" ;;
         feeder) F="$STAGE/control/watchdog_feeder.log" ;;
+        gunyah-session) F="$T/data/local/tmp/oneos-ios/logs/kms-session.log" ;;
+        gunyah-crosvm) F="$T/data/local/tmp/oneos-ios/logs/crosvm.log" ;;
+        gunyah-console) F="$T/data/local/tmp/oneos-ios/logs/console.log" ;;
+        gunyah-bridge) F="$T/data/local/tmp/oneos-ios/logs/hw-bridge.log" ;;
         xnuhost-[0-9]*)
             is_dec "${1#xnuhost-}" || usage "'$1' is not a session log"
             F="$STAGE/logs/$1.log" ;;
@@ -2778,6 +3178,8 @@ do_logs() {
         done
     fi
     for id in switch return display feeder; do log_row "$id"; done
+    # The Gunyah session keeps its own logs: without them a report of a black screen there says nothing.
+    for id in gunyah-session gunyah-crosvm gunyah-console gunyah-bridge; do log_row "$id"; done
     say "@@OK logs"
 }
 
@@ -2853,7 +3255,11 @@ case "$verb" in
     restore) do_restore_kernel "$@" ;;
     repair-ikernel) do_repair_ikernel "$@" ;;
     update-ikernel) do_update_ikernel "$@" ;;
+    remove-old-ios) do_remove_old_ios "$@" ;;
+    gunyah-prepare) do_gunyah_prepare "$@" ;;
+    gunyah-reset) do_gunyah_reset "$@" ;;
     ikernel-storage) do_ikernel_storage "$@" ;;
+    storage) do_storage "$@" ;;
     switch) do_switch "$@" ;;
     return) do_return "$@" ;;
     remove) do_remove "$@" ;;
@@ -2872,5 +3278,5 @@ case "$verb" in
     sapd-place) do_sapd_place "$@" ;;
     sapd-kit) do_sapd_kit "$@" ;;
     corefetch) do_corefetch "$@" ;;
-    *) usage "oneios_root.sh status|begin|receive|script|kbinput|kbcache|kbclean|finish|restore|repair-ikernel|update-ikernel|ikernel-storage|switch|return|remove|check|uncheck|checkfile|logs|switchlog|logfile|tool|untool|conf|corefp-place|patches|addon-merge|sapd-place|sapd-kit|corefetch" ;;
+    *) usage "oneios_root.sh status|begin|receive|script|kbinput|kbcache|kbclean|finish|restore|repair-ikernel|update-ikernel|remove-old-ios|ikernel-storage|storage|gunyah-prepare|gunyah-reset|switch|return|remove|check|uncheck|checkfile|logs|switchlog|logfile|tool|untool|conf|corefp-place|patches|addon-merge|sapd-place|sapd-kit|corefetch" ;;
 esac

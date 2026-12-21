@@ -3,6 +3,7 @@ package com.fahadali.oneos.session
 import android.content.Context
 import android.net.Uri
 import com.fahadali.oneos.BuildConfig
+import com.fahadali.oneos.R
 import android.os.SystemClock
 import com.fahadali.oneos.core.device.FactProbe
 import com.fahadali.oneos.core.model.TransferMeter
@@ -10,6 +11,10 @@ import com.fahadali.oneos.core.model.Hashes
 import com.fahadali.oneos.core.model.Level
 import com.fahadali.oneos.core.model.OneiosEngine
 import com.fahadali.oneos.core.model.OneiosFailure
+import com.fahadali.oneos.core.model.OneiosUpgrade
+import com.fahadali.oneos.core.model.OneiosUpgrade.Stage
+import com.fahadali.oneos.ui.OneiosCrashReports
+import com.fahadali.oneos.ui.OneiosUpgradeReports
 import com.fahadali.oneos.core.model.OneiosFile
 import com.fahadali.oneos.core.model.OneiosImageChoice
 import com.fahadali.oneos.core.model.OneiosKind
@@ -35,6 +40,7 @@ import com.fahadali.oneos.core.root.OneiosKernelUpdate
 import com.fahadali.oneos.core.root.OneiosMakeImage
 import com.fahadali.oneos.core.root.OneiosNativeUpdate
 import com.fahadali.oneos.core.root.OneiosRoot
+import com.fahadali.oneos.core.root.OneiosUsage
 import com.fahadali.oneos.core.root.OneiosStatus
 import com.fahadali.oneos.core.root.RootProbe
 import com.fahadali.oneos.core.root.RootReply
@@ -137,6 +143,8 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
 
     @Volatile private var cancelled = false
     private val nativeUpdate = OneiosNativeUpdate()
+    // Only the serial job worker writes this. Cleared before publishing IDLE.
+    private var upgrade: OneiosUpgradeReports.Trace? = null
 
     /** Consume once in a foreground activity, even if the job finished in the background. */
     fun takeNativeBootPrompt(): Boolean {
@@ -288,6 +296,14 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
         private set
 
     /**
+     * Whether the Android takeover was tested on this phone ([OneiosSystem.takeoverTestedOn]): false adds the
+     * [OneiosSystem.TAKEOVER_UNTESTED_ACK] tick to the Switch sheet before a takeover (iKernel, or the toggle on).
+     * Read with [offered]; null until then.
+     */
+    @Volatile var takeoverTested: Boolean? = null
+        private set
+
+    /**
      * Whether this phone is the one iOS is mainly tested on ([OneiosSystem.testedOn]): false on an offered phone
      * that is not (the Galaxy A56), so the Switch sheet shows the not-this-phone tick that [OneiosSystem.gate] asks
      * for, with [notThisPhoneNote]. Read with [offered]; null until then.
@@ -317,12 +333,15 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
      */
     fun imageChoice(): OneiosImageChoice = imageChoices().first()
 
+    /** Current phone profile on the main thread (last [offered] read, falling back to Android Build fields). */
+    fun resolvedProfile(): PhoneProfile? =
+        choiceProfile ?: Profiles.resolve(android.os.Build.MODEL.orEmpty(), android.os.Build.DEVICE.orEmpty(), android.os.Build.SOC_MODEL.orEmpty()).profile
+
     /**
      * Every image Make iOS image offers on this phone, the recommended one first ([OneiosImageChoice.choicesOf]): iOS
-     * 27.2.1 (24B156), recommended, and iOS 27.0.1 (24A446), older, on every phone but the A55 and A56; iOS 16.5 there.
+     * 27.3 (24C69), recommended, then 27.2.1 (24B156) and 27.0.1 (24A446), on every phone but the A55 and A56; iOS 16.5 there.
      */
-    fun imageChoices(): List<OneiosImageChoice> =
-        OneiosImageChoice.choicesOf(choiceProfile ?: Profiles.resolve(android.os.Build.MODEL.orEmpty(), android.os.Build.DEVICE.orEmpty(), android.os.Build.SOC_MODEL.orEmpty()).profile)
+    fun imageChoices(): List<OneiosImageChoice> = OneiosImageChoice.choicesOf(resolvedProfile())
 
     private fun offered(app: Context): Boolean =
         runCatching {
@@ -331,6 +350,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             val devices = OneiosDevices.current(app).devices
             val hostRow = OneiosSystem.hostDeviceFor(devices, facts.model, facts.socProps.model, facts.device)
             takeoverOffered = OneiosSystem.takeoverOfferedOn(profile, hostRow)
+            takeoverTested = OneiosSystem.takeoverTestedOn(profile, hostRow)
             tested = OneiosSystem.testedOn(profile, hostRow)
             notThisPhoneNote = OneiosSystem.notThisPhoneNote(profile, hostRow)
             val image = OneiosImageChoice.of(profile)
@@ -391,6 +411,14 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
      */
     private fun job(ctx: Context, phase: Phase, kind: OneiosFlow.Job, first: String, onOk: (() -> Unit)? = null, work: (Context) -> String?) {
         val readOnly = kind == OneiosFlow.Job.CHECK || kind == OneiosFlow.Job.PATCHES
+        // Replacing the APK stops this process. Don't start a migration while
+        // Android is awaiting consent to replace it; never block the way back.
+        val upgrading = OneiosUpgradeReports.kind(kind)
+        if (OneiosUpgradeReports.blocksDuringAppUpdate(kind) && AppUpdater.replacingApp && !state.busy) {
+            val why = "Finish or cancel the OneOS app update before updating iOS."
+            update(state.copy(last = kind, failed = true, message = why, failure = why, failureAt = null))
+            return
+        }
         if (!canStart(readOnly)) {
             if (!state.busy) {
                 val why = "${blocker(readOnly) ?: "Another task"} is still running. Wait for it to finish and try again."
@@ -406,7 +434,19 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
         if (state.copying) OneiosService.start(app)
         val before = state.status
         executor.execute {
+            upgrade = upgrading?.let {
+                val target = if (kind == OneiosFlow.Job.UPDATE_IKERNEL) OneiosNativeUpdate.TARGET_BUILD else null
+                OneiosUpgradeReports.Trace(
+                    app = app,
+                    kind = it,
+                    before = before,
+                    target = target,
+                    operation = OneiosUpgradeReports.operationLabel(kind),
+                    engine = before?.engine?.word,
+                )
+            }
             val result = runCatching { work(app) }
+            val stopped = cancelled
             val lastStep = state.message
             val offered = state.offered ?: offered(app)
             // A check shows the stage as soon as root has said it, and the last check as it runs (OneiosStatus.partial).
@@ -431,6 +471,14 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             // During a switch or return, One UI can stop before the follow-up status answers.
             val statusFailure = result.isSuccess && read.isFailure && kind != OneiosFlow.Job.SWITCH && kind != OneiosFlow.Job.RETURN
             val why = (result.exceptionOrNull() ?: read.exceptionOrNull()?.takeIf { statusFailure })?.let(OneiosFailure::cause)
+            // Persist the original operation even if the follow-up check changes
+            // the visible retry action. A user cancellation is not a failure.
+            runCatching {
+                if (statusFailure) upgrade?.step(Stage.POSTCHECK)
+                upgrade?.end(why, read.getOrNull(), stopped, phaseLabel = lastStep)
+                if (kind == OneiosFlow.Job.CHECK && why == null) OneiosUpgradeReports.checked(app, status)
+            }
+            upgrade = null
             val failedStep = when {
                 !statusFailure -> lastStep
                 kind == OneiosFlow.Job.CHECK -> state.message
@@ -455,7 +503,10 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             if (result.isSuccess) onOk?.invoke()
             // Opt-in performance telemetry of the last session: only after a check that found no session open (it
             // returns at once when the user did not opt in; the send runs on its own thread, at most every 30 min).
-            if (why == null && kind == OneiosFlow.Job.CHECK) com.fahadali.oneos.ui.OneiosTelemetry.maybeSend(app, status)
+            if (why == null && kind == OneiosFlow.Job.CHECK) {
+                com.fahadali.oneos.ui.OneiosTelemetry.maybeSend(app, status)
+                OneiosCrashReports.checkAfterReturn(app, status)
+            }
         }
     }
 
@@ -591,6 +642,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
         if (unless != null && (release.version == unless || (onlyNewer && OneiosAppReleases.compareVersions(release.version, unless) <= 0))) {
             return release to null
         }
+        upgrade?.step(Stage.DOWNLOAD, release.version.takeIf { upgrade?.kind == OneiosUpgrade.Kind.RUNTIME })
         val shaAnswer = http(release.sha256Url)
         if (shaAnswer.first != 200) throw Failed("${release.assetName}.sha256 could not be downloaded (${shaAnswer.first})")
         val sha = OneiosReleases.parseSha256(shaAnswer.second.toString(Charsets.UTF_8), release.assetName)
@@ -600,6 +652,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
         val file = File(dir, release.assetName)
         return try {
             download(release.assetUrl, file, release.assetBytes, sha)
+            upgrade?.step(Stage.VERIFY)
             meter.reset()
             val m = stage(app, OneiosKind.RUNTIME) { file.inputStream() }
             remember(app, m)
@@ -762,6 +815,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             OneiosManifests.kernelProblem(st.image?.build, kb, st.kbOf(build).kernelcacheSha256, kernel != null)?.let { throw Failed(it) }
             val bid = kernel?.buildId ?: throw Failed("the staged runtime carries no kernel")
             val more = if (build == OneiosImageChoice.IOS_27.build && kernel.path == "kernel/xnu.macho") emptyList() else listOf(OneiosImageChoice.kbDirOf(build), kernel.path)
+            upgrade?.step(Stage.ACTIVATE)
             val done = must(root(app, OneiosRoot.Verb.FINISH, listOf("kernel", kcSha256.lowercase(java.util.Locale.ROOT), bid) + more))
             // An iOS 16.5 set: what root did with the A56's GPU addon too (its a56-gpu line).
             OneiosKernelUpdate.activatedText(bid, done.reply.results)
@@ -775,8 +829,9 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
     fun updateIkernel(ctx: Context) =
         job(ctx, Phase.STAGING, OneiosFlow.Job.UPDATE_IKERNEL, "Checking the current iOS installation…") { app ->
             val result = nativeUpdate.install(
-                initial = readStatus(app),
+                initial = readStatus(app).also { upgrade?.installed(it) },
                 updateRuntime = { installed ->
+                    upgrade?.step(Stage.RUNTIME)
                     say("Checking for a newer OneiOS runtime…")
                     val (_, line) = stageRelease(app, null, unless = installed, onlyNewer = true)
                     if (line != null) {
@@ -784,34 +839,121 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
                         update(state.copy(done = 0, total = 0, file = null))
                     }
                     say("Checking the updated runtime…")
-                    readStatus(app)
+                    readStatus(app).also { upgrade?.installed(it) }
                 },
                 updateNative = {
+                    upgrade?.step(Stage.CHECK)
                     must(
                         root(
                             app, OneiosRoot.Verb.UPDATE_IKERNEL,
                             silenceMs = 30 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
-                            onLine = { reply -> reply.steps.lastOrNull()?.takeIf { it != state.message }?.let(::say) },
+                            onLine = { reply ->
+                                reply.steps.lastOrNull()?.takeIf { it != state.message }?.let { label ->
+                                    upgrade?.step(OneiosUpgrade.nativeStep(label))
+                                    say(label)
+                                }
+                            },
                         ),
                     ).reply.results
                 },
             )
+            upgrade?.step(Stage.POSTCHECK)
             say("Checking iOS 27.3 before switching…")
             result
+        }
+
+    /** Deletes the iOS copy the 27.3 update replaced. Root checks iOS 27.3 first and refuses during a session. */
+    fun removeOldIos(ctx: Context) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.REMOVE_OLD_IOS, "Checking iOS 27.3…") { app ->
+            val done = must(
+                root(
+                    app, OneiosRoot.Verb.REMOVE_OLD_IOS,
+                    silenceMs = 30 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
+                    onLine = { reply -> reply.steps.lastOrNull()?.takeIf { it != state.message }?.let(::say) },
+                ),
+            )
+            val bytes = OneiosNativeUpdate.freed(done.reply.results) ?: throw Failed("Root did not confirm that the old iOS copy is gone.")
+            if (bytes == 0L) "There was no old iOS copy." else "Old iOS copy deleted: ${Units.bytes(bytes)} freed."
         }
 
     /** Local repair, not a switch: leave the phone in One UI and refresh preflight afterwards. */
     fun repairIkernel(ctx: Context) =
         job(ctx, Phase.STAGING, OneiosFlow.Job.REPAIR_IKERNEL, "Checking the staged runtime and image…") { app ->
+            upgrade?.step(Stage.PREPARE, label = "Checking the staged runtime and image…")
             must(
                 root(
                     app, OneiosRoot.Verb.REPAIR_IKERNEL,
                     // Local image hashing and unpacking can take minutes without an output line.
                     silenceMs = 30 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
-                    onLine = { reply -> reply.steps.lastOrNull()?.takeIf { it != state.message }?.let(::say) },
+                    onLine = { reply ->
+                        reply.steps.lastOrNull()?.takeIf { it != state.message }?.let { label ->
+                            upgrade?.noteLine(label)
+                            say(label)
+                        }
+                    },
                 ),
             )
             "iKernel files verified."
+        }
+
+    /** Download and stage the Gunyah guest in One UI. Switching remains a separate user action. */
+    fun prepareGunyah(ctx: Context) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.GUNYAH_PREPARE, ctx.getString(R.string.oneios_gunyah_prepare_check)) { app ->
+            upgrade?.step(Stage.PREPARE, label = ctx.getString(R.string.oneios_gunyah_prepare_check))
+            must(
+                root(
+                    app, OneiosRoot.Verb.GUNYAH_PREPARE,
+                    silenceMs = 30 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
+                    onLine = { reply ->
+                        reply.steps.lastOrNull()?.takeIf { it != state.message }?.let { label ->
+                            upgrade?.noteLine(label)
+                            say(label)
+                        }
+                    },
+                ),
+            )
+            app.getString(R.string.oneios_gunyah_prepare_done)
+        }
+
+    /** Deletes the Gunyah guest and what a failed setup left, so setup starts over. */
+    fun resetGunyah(ctx: Context) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.GUNYAH_RESET, ctx.getString(R.string.oneios_gunyah_reset_running)) { app ->
+            upgrade?.step(Stage.PREPARE, label = ctx.getString(R.string.oneios_gunyah_reset_running))
+            must(
+                root(
+                    app, OneiosRoot.Verb.GUNYAH_RESET,
+                    silenceMs = 5 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
+                    onLine = { reply ->
+                        reply.steps.lastOrNull()?.takeIf { it != state.message }?.let { label ->
+                            upgrade?.noteLine(label)
+                            say(label)
+                        }
+                    },
+                ),
+            )
+            app.getString(R.string.oneios_gunyah_reset_done)
+        }
+
+    /**
+     * The storage page's picked old files ([OneiosUsage]). The old iOS copy and the Gunyah guest go through their own
+     * verbs, which check iOS 27.3 and end a setup that still runs. Root refuses all of them during a session.
+     */
+    fun cleanStorage(ctx: Context, parts: List<OneiosUsage.Part>) =
+        job(ctx, Phase.STAGING, OneiosFlow.Job.CLEAN_STORAGE, ctx.getString(R.string.oneios_usage_running)) { app ->
+            fun run(verb: OneiosRoot.Verb, args: List<String> = emptyList()) = must(
+                root(
+                    app, verb, args, silenceMs = 30 * 60_000L, firstLineMs = ROOT_FIRST_LINE_MS,
+                    onLine = { reply -> reply.steps.lastOrNull()?.takeIf { it != state.message }?.let(::say) },
+                ),
+            )
+            fun free() = app.filesDir.usableSpace
+            val before = free()
+            // Remove the replaced native copy first while ikernel-root is still present for old-v54 verification.
+            if (OneiosUsage.Part.OLD_IOS in parts) run(OneiosRoot.Verb.REMOVE_OLD_IOS)
+            val plain = parts.filter { it in OneiosUsage.PLAIN }.map { it.id }
+            if (plain.isNotEmpty()) run(OneiosRoot.Verb.STORAGE, listOf("clean") + plain)
+            if (OneiosUsage.Part.GUNYAH in parts) run(OneiosRoot.Verb.GUNYAH_RESET)
+            app.getString(R.string.oneios_usage_done, Units.bytes((free() - before).coerceAtLeast(0)))
         }
 
     /** Back to the kept kernel set after a kernel update, with its own receipt. */
@@ -1034,7 +1176,8 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             update(state.copy(last = OneiosFlow.Job.SWITCH, failed = true, failureAt = null, failure = "$why is still running. Wait for it to finish, then switch again."))
             return
         }
-        val effectiveTakeover = takeover || engine == OneiosEngine.IKERNEL
+        // Gunyah's own session stops One UI: never the Android takeover of xnuhost.
+        val effectiveTakeover = (takeover && engine != OneiosEngine.GUNYAH) || engine == OneiosEngine.IKERNEL
         job(ctx, Phase.SWITCHING, OneiosFlow.Job.SWITCH, "Checking phone profile and switch gates…") { app ->
             val facts = FactProbe(app).collect(RootProbe(app).signals())
             val profile = Profiles.resolve(facts).profile
@@ -1064,6 +1207,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
                 if (!staged.ok) break
             }
             say("Running pre-switch checks…")
+            upgrade?.step(Stage.PREFLIGHT, label = "Running pre-switch checks…")
             var lastStep: String? = null
             val dispatched = must(
                 root(
@@ -1075,6 +1219,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
                         val step = r.steps.lastOrNull()
                         if (step != null && step != lastStep) {
                             lastStep = step
+                            upgrade?.noteLine(step)
                             say(step)
                         }
                     },
@@ -1087,6 +1232,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
             val name = OneiosSystem.shortName(state.status?.bootVersion ?: OneiosImageChoice.of(profile).version)
             when {
                 engine == OneiosEngine.IKERNEL -> "Switching to $name (iKernel Native)…"
+                engine == OneiosEngine.GUNYAH -> "Switching to iOS 27 (Gunyah)…"
                 effectiveTakeover -> "Switching to $name (Android takeover)…"
                 else -> "Switching to $name…"
             }
@@ -1155,6 +1301,7 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
         val scripts = sessionFiles(app)
         val root = object : OneiosImport.Root {
             override fun run(verb: OneiosRoot.Verb, args: List<String>, feed: RootShell.Feed?, silenceMs: Long): String? {
+                if (verb == OneiosRoot.Verb.FINISH) upgrade?.step(Stage.ACTIVATE)
                 val r = root(app, verb, args, feed, silenceMs)
                 return if (r.ok) null else r.problem
             }
@@ -1181,6 +1328,8 @@ object OneiosJob : BackgroundJob<OneiosJob.State>(State(), "oneos-oneios") {
                         throw Failed("This runtime needs OneOS $need or newer; this is ${BuildConfig.VERSION_NAME}.")
                     }
                 }
+                val target = if (kind == OneiosKind.RUNTIME) manifest.version else manifest.build
+                upgrade?.step(Stage.STAGE, target.takeUnless { upgrade?.kind == OneiosUpgrade.Kind.NATIVE })
                 bytes(0, manifest.bytes, force = true)
             }.manifest
             // The staged runtime's own device manifest (OneiosDevices' source 3): read again from the package, cheaply.

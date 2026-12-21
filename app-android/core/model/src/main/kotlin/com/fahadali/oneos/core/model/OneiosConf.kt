@@ -86,6 +86,7 @@ object OneiosConf {
         fun problem(value: String): String? = when {
             value.isEmpty() && kind != Kind.TEXT -> "a value is needed"
             value.contains('\n') || value.contains('\r') -> "one line only"
+            name == OneiosIkernelFeatures.SWITCH_NAME -> OneiosIkernelFeatures.validate(value)
             kind == Kind.BOOL -> if (truthy(value) == null) "on or off (1 or 0)" else null
             kind == Kind.CHOICE -> values?.takeIf { it.isNotEmpty() && value !in it }?.let { "one of ${it.joinToString(", ")}" }
             kind == Kind.INT -> {
@@ -97,6 +98,8 @@ object OneiosConf {
                     else -> null
                 }
             }
+            kind == Kind.TEXT && maxLen != null && maxLen > 0L && value.toByteArray(Charsets.UTF_8).size >= maxLen ->
+                "shorter than $maxLen bytes"
             else -> null
         }
     }
@@ -329,6 +332,18 @@ object OneiosConf {
     fun hardwareSettings(catalog: Catalog, show: Show): List<HardwareSetting> =
         catalog.hardware.map { HardwareSetting(it, show.set[it.key]) }
 
+    /**
+     * When a staged runtime accepts `ikernel-features` in `keys` but has not yet promoted it into `switches`,
+     * return a row for it so the Switches screen still offers the 10-feature checklist. Returns null when the
+     * catalog already exposes `ikernel-features` in `switches` (to avoid duplication) or does not support it at all.
+     */
+    fun ikernelFeaturesFallbackRow(catalog: Catalog, show: Show): Row? {
+        if (catalog.switches.any { it.name == OneiosIkernelFeatures.SWITCH_NAME }) return null
+        if (catalog.keys.none { it.name == OneiosIkernelFeatures.SWITCH_NAME }) return null
+        val sw = OneiosIkernelFeatures.fallbackSwitch()
+        return Row(sw, show.valueOf(sw))
+    }
+
     /** The rows grouped by the catalog's `group`, in the catalog's order of first appearance. */
     fun groups(catalog: Catalog, show: Show): List<Group> =
         catalog.switches.groupBy { it.group }.map { (g, list) -> Group(g, list.map { Row(it, show.valueOf(it)) }) }
@@ -385,7 +400,8 @@ object OneiosConf {
             ),
             unsets = OneiosEngine.IKERNEL_CLEARED_RAM_KEYS.map { Change.Unset(it) },
         )
-        OneiosEngine.XNU -> if (explicitXnu) {
+        // Gunyah is not an xnuhost.conf engine (OneiosSystem.ENGINE_GUNYAH): the conf keeps hosted XNU.
+        OneiosEngine.XNU, OneiosEngine.GUNYAH -> if (explicitXnu) {
             EnginePlan(sets = listOf(Change.Put("engine", OneiosEngine.XNU.word)), unsets = emptyList())
         } else {
             EnginePlan(sets = emptyList(), unsets = listOf(Change.Unset("engine")))
@@ -400,7 +416,7 @@ object OneiosConf {
     fun applyEngine(text: String, engine: OneiosEngine, explicitXnu: Boolean = false): String {
         val drop = when (engine) {
             OneiosEngine.IKERNEL -> (setOf("engine", "session-mode") + OneiosEngine.IKERNEL_CLEARED_RAM_KEYS)
-            OneiosEngine.XNU -> setOf("engine")
+            OneiosEngine.XNU, OneiosEngine.GUNYAH -> setOf("engine")
         }
         val kept = mutableListOf<String>()
         for (raw in text.split('\n')) {
@@ -419,7 +435,7 @@ object OneiosConf {
                 kept += "engine=${OneiosEngine.IKERNEL.word}"
                 kept += "session-mode=${OneiosSystem.MODE_TAKEOVER}"
             }
-            OneiosEngine.XNU -> if (explicitXnu) {
+            OneiosEngine.XNU, OneiosEngine.GUNYAH -> if (explicitXnu) {
                 kept += "engine=${OneiosEngine.XNU.word}"
             }
         }

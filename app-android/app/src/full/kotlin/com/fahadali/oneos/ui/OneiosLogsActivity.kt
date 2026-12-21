@@ -86,7 +86,7 @@ class OneiosLogsActivity : EdgeToEdgeActivity() {
             PrebootCards.row(
                 quick, getString(R.string.oneios_reporting_title), getString(R.string.oneios_reporting_summary),
                 chevron = true, enabled = idle,
-            ) { OneiosReporting.menu(this) }
+            ) { startActivity(OneiosReportsActivity.intent(this)) }
         }
 
         val sessions = PrebootCards.section(list, getString(R.string.oneios_logs_sessions))
@@ -117,6 +117,10 @@ class OneiosLogsActivity : EdgeToEdgeActivity() {
                         "switch" -> R.string.oneios_logs_switch
                         "return" -> R.string.oneios_logs_return
                         "display" -> R.string.oneios_logs_display
+                        "gunyah-session" -> R.string.oneios_logs_gunyah_session
+                        "gunyah-crosvm" -> R.string.oneios_logs_gunyah_crosvm
+                        "gunyah-console" -> R.string.oneios_logs_gunyah_console
+                        "gunyah-bridge" -> R.string.oneios_logs_gunyah_bridge
                         else -> R.string.oneios_logs_feeder
                     },
                 )

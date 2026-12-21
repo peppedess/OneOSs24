@@ -271,7 +271,18 @@ class OneiosFlowTest {
         assertFalse(installed.canUpdateNative)
         assertEquals("27.3", installed.bootVersion)
         assertEquals("24B156", installed.image?.build)
+        assertTrue(installed.hostedOlderThanNative)
+        assertFalse(installed.nativeOlderThanHosted)
+        assertEquals("27.3", installed.nativeVersion)
         assertEquals("27.2.1", installed.copy(engine = com.fahadali.oneos.core.model.OneiosEngine.XNU).bootVersion)
+        val aligned = installed.copy(image = OneiosStatus.Image("1", "27.3", "24C69", 12345))
+        assertFalse(aligned.hostedOlderThanNative)
+        assertFalse(aligned.nativeOlderThanHosted)
+        val nativeBehind = aligned.copy(nativeBuild = "24B156")
+        assertTrue(nativeBehind.nativeOlderThanHosted)
+        assertTrue(nativeBehind.canUpdateNative)
+        assertEquals("27.2.1", nativeBehind.bootVersion)
+        assertEquals("27.3", nativeBehind.copy(engine = com.fahadali.oneos.core.model.OneiosEngine.XNU).bootVersion)
         assertNull(status("native 24C69", "native 24B156").nativeBuild)
         assertNull(status("native unknown").nativeBuild)
         assertTrue(runCatching { update.install(old, { old }, install) }.isFailure)
@@ -281,6 +292,46 @@ class OneiosFlowTest {
         update.install(old, { installed }, install)
         assertEquals(listOf("0.1.6", "install"), steps)
         assertTrue(runCatching { update.install(old, { eligible.copy(sessionOpen = true) }, install) }.isFailure)
+    }
+
+    @Test
+    fun onlyAPhoneWithNoIosIsOfferedTheLatestFirst() {
+        val fresh = status("stage present", "engine xnu 0 0", "session none never", "outcome none", "ready 0 nothing yet")
+        assertTrue(OneiosNativeUpdate.offerLatest(fresh))
+        assertTrue(OneiosNativeUpdate.offerLatest(status("stage none")))
+        assertFalse(OneiosNativeUpdate.offerLatest(null))
+        assertFalse(OneiosNativeUpdate.offerLatest(fresh.copy(checking = true)))
+        assertFalse(OneiosNativeUpdate.offerLatest(fresh.copy(sessionState = "returned")))
+        assertFalse(OneiosNativeUpdate.offerLatest(fresh.copy(lastReturn = "inplace")))
+        val image = status("stage present", runtime, "image 1 27.2.1 24B156 12345", "engine ikernel 1 1", "native unprepared", "ready 1")
+        assertFalse(OneiosNativeUpdate.offerLatest(image))
+        // The pick starts the update only when the image is made and iKernel is on, and only when it was picked.
+        assertTrue(OneiosNativeUpdate.startLatest(true, image))
+        assertFalse(OneiosNativeUpdate.startLatest(false, image))
+        assertFalse(OneiosNativeUpdate.startLatest(true, image.copy(engine = com.fahadali.oneos.core.model.OneiosEngine.XNU)))
+        assertFalse(OneiosNativeUpdate.startLatest(true, image.copy(nativeBuild = "24C69")))
+        assertEquals(21_474_836_480L, OneiosNativeUpdate.freed(listOf("native-old-freed 21474836480")))
+        assertNull(OneiosNativeUpdate.freed(emptyList()))
+        assertTrue(status("native 24C69", "native-old 1").nativeOldCopy)
+        assertFalse(status("native 24C69").nativeOldCopy)
+    }
+
+    @Test
+    fun nativeUpdateRefreshesMissingCompanionAndRechecksBeforeMigration() {
+        val update = OneiosNativeUpdate()
+        val partial = status("stage present", runtime, "image 1 27.2.1 24B156 12345", "engine ikernel 1 1",
+            "native 24B156", "native-companion missing", "ready 1")
+        assertTrue(partial.canUpdateNative && partial.needsNativeRuntime)
+        val steps = mutableListOf<String>()
+        val refusal = runCatching {
+            update.install(partial, { partial }, { error("must not enter migration") })
+        }.exceptionOrNull()
+        assertTrue(refusal?.message.orEmpty().contains("companion kit"))
+        val complete = partial.copy(nativeCompanionMissing = false)
+        update.install(partial, { steps += it; complete }, { steps += "migrate"; listOf("native 24C69") })
+        assertEquals(listOf("0.1.6", "migrate"), steps)
+        update.install(complete, { error("already complete") }, { listOf("native 24C69") })
+        assertFalse(partial.copy(nativeBuild = "24C69").needsNativeRuntime)
     }
 
     @Test

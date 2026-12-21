@@ -122,6 +122,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
 
     /** Stores [code] (empty: test channel off); false when it is no test channel code. */
     fun setTestCode(ctx: Context, code: String): Boolean {
+        if (replacingApp) return false
         val c = code.trim()
         if (c.isNotEmpty() && AppUpdate.testUrl(c) == null) return false
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -133,16 +134,28 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
 
     fun dir(ctx: Context): File = File(ctx.applicationContext.filesDir, "oneos-update").apply { mkdirs() }
 
-    private fun othersBusy() =
-        StageCheck.state.busy || PrepareJob.state.busy || LaunchJob.state.busy || LogJob.state.busy ||
-            OldStagesJob.state.busy || RemoveJob.state.busy
+    internal val replacingApp: Boolean
+        get() = state.phase == Phase.DOWNLOADING || state.phase == Phase.INSTALLING || state.phase == Phase.CONFIRM
+
+    private fun othersBusy(): Boolean = AppUpdateBusyCheck.isBlocked(
+        oneiosPhase = OneiosJob.state.phase,
+        toolFlow = OneiosToolJob.state.flow,
+        stageCheckBusy = StageCheck.state.busy,
+        prepareBusy = PrepareJob.state.busy,
+        launchBusy = LaunchJob.state.busy,
+        logJobBusy = LogJob.state.busy,
+        oldStagesPhase = OldStagesJob.state.phase,
+        removeBusy = RemoveJob.state.busy,
+        confWriting = OneiosConfJob.state.writing,
+        storageSaving = OneiosStorageJob.state.saving,
+    )
 
     /**
      * Checks for a newer OneOS APK: the test channel keeps its own update.json; normal builds check recent OneiOS
      * GitHub releases through [UpdateCheck] (signed with the OneiOS debug key, shared with the runtime check).
      */
     fun check(ctx: Context, force: Boolean = false) {
-        if (state.busy) return
+        if (state.busy || state.phase == Phase.CONFIRM) return
         val app = ctx.applicationContext
         val testUrl = AppUpdate.testUrl(testCode(app))
         if (testUrl == null) {
@@ -172,7 +185,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
     /** Publish metadata from the selected source; download/install still verifies hash, package, newer code and signer. */
     internal fun offer(app: Context, candidate: Result<AppUpdate?>) {
         if (testCode(app) != null) return
-        if (state.phase == Phase.DOWNLOADING || state.phase == Phase.INSTALLING || state.phase == Phase.CONFIRM) return
+        if (replacingApp) return
         val failure = candidate.exceptionOrNull()
         val u = candidate.getOrNull()?.takeIf { it.newerThan(BuildConfig.VERSION_CODE) }
         update(
@@ -186,7 +199,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
     }
 
     internal fun markChecking(app: Context, force: Boolean) {
-        if (testCode(app) != null || state.busy) return
+        if (testCode(app) != null || state.busy || state.phase == Phase.CONFIRM) return
         if (force || state.phase == Phase.IDLE) update(state.copy(phase = Phase.CHECKING, message = null))
     }
 
@@ -217,7 +230,7 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
     /** Downloads, checks and installs [State.update]; the app is replaced and reopened. */
     fun install(ctx: Context) {
         val u = state.update ?: return
-        if (state.busy || !u.newerThan(BuildConfig.VERSION_CODE)) return
+        if (state.busy || state.phase == Phase.CONFIRM || !u.newerThan(BuildConfig.VERSION_CODE)) return
         if (othersBusy()) {
             update(State(Phase.FAILED, u, message = AppText.get(R.string.job_update_busy)))
             return
@@ -366,4 +379,60 @@ object AppUpdater : BackgroundJob<AppUpdater.State>(State(), "oneos-update") {
             c.disconnect()
         }
     }
+}
+
+/** Pure JVM-testable bridge from app session job states to [AppUpdatePolicy.isBlockedByOtherJobs] (issue #436). */
+internal object AppUpdateBusyCheck {
+    fun activeJobs(
+        oneiosPhase: OneiosJob.Phase = OneiosJob.Phase.IDLE,
+        toolFlow: OneiosToolJob.Flow? = null,
+        stageCheckBusy: Boolean = false,
+        prepareBusy: Boolean = false,
+        launchBusy: Boolean = false,
+        logJobBusy: Boolean = false,
+        oldStagesPhase: OldStagesJob.Phase = OldStagesJob.Phase.IDLE,
+        removeBusy: Boolean = false,
+        confWriting: Boolean = false,
+        storageSaving: Boolean = false,
+    ): AppUpdatePolicy.ActiveJobs = AppUpdatePolicy.ActiveJobs(
+        oneiosMutating = oneiosPhase != OneiosJob.Phase.IDLE && oneiosPhase != OneiosJob.Phase.CHECKING,
+        oneiosToolWork = toolFlow?.mode == "work",
+        prepareBusy = prepareBusy,
+        launchBusy = launchBusy,
+        oldStagesMutating = oldStagesPhase == OldStagesJob.Phase.DELETING || oldStagesPhase == OldStagesJob.Phase.RESTORING,
+        removeBusy = removeBusy,
+        confWriting = confWriting,
+        storageSaving = storageSaving,
+        oneiosChecking = oneiosPhase == OneiosJob.Phase.CHECKING,
+        oneiosToolRead = toolFlow?.mode == "read",
+        stageCheckBusy = stageCheckBusy,
+        logJobBusy = logJobBusy,
+        oldStagesListing = oldStagesPhase == OldStagesJob.Phase.LISTING,
+    )
+
+    fun isBlocked(
+        oneiosPhase: OneiosJob.Phase = OneiosJob.Phase.IDLE,
+        toolFlow: OneiosToolJob.Flow? = null,
+        stageCheckBusy: Boolean = false,
+        prepareBusy: Boolean = false,
+        launchBusy: Boolean = false,
+        logJobBusy: Boolean = false,
+        oldStagesPhase: OldStagesJob.Phase = OldStagesJob.Phase.IDLE,
+        removeBusy: Boolean = false,
+        confWriting: Boolean = false,
+        storageSaving: Boolean = false,
+    ): Boolean = AppUpdatePolicy.isBlockedByOtherJobs(
+        activeJobs(
+            oneiosPhase = oneiosPhase,
+            toolFlow = toolFlow,
+            stageCheckBusy = stageCheckBusy,
+            prepareBusy = prepareBusy,
+            launchBusy = launchBusy,
+            logJobBusy = logJobBusy,
+            oldStagesPhase = oldStagesPhase,
+            removeBusy = removeBusy,
+            confWriting = confWriting,
+            storageSaving = storageSaving,
+        ),
+    )
 }
