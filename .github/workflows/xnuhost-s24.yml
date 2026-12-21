@@ -12,7 +12,7 @@ on:
     inputs:
       oneios_tag:
         description: "Tag di akshaynexus/OneiOS"
-        default: "v0.1.112"
+        default: "v0.1.114"
   push:
     branches: [oneios]
     paths:
@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      TAG: ${{ inputs.oneios_tag || 'v0.1.112' }}
+      TAG: ${{ inputs.oneios_tag || 'v0.1.114' }}
     steps:
       - uses: actions/checkout@v4
         with:
