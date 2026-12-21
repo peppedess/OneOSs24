@@ -205,7 +205,10 @@ object OneiosRoot {
             args.getOrNull(i)?.let { if (!OneiosManifests.validPath(it)) p += "${verb.word}: '${it.take(40)}' is not a plain relative path" }
         }
         when (verb) {
-            Verb.STATUS, Verb.REMOVE, Verb.RETURN, Verb.LOGS, Verb.UNTOOL, Verb.KBCLEAN,
+            Verb.STATUS -> if (args.isNotEmpty() && args != listOf(OneiosSystem.AUTOMATIC_ENGINE)) {
+                p += "status takes only an optional ikernel-metal"
+            }
+            Verb.REMOVE, Verb.RETURN, Verb.LOGS, Verb.UNTOOL, Verb.KBCLEAN,
             Verb.REPAIR_IKERNEL, Verb.UPDATE_IKERNEL, Verb.REMOVE_OLD_IOS, Verb.GUNYAH_PREPARE, Verb.GUNYAH_RESET -> need(0)
             Verb.STORAGE -> when (args.firstOrNull()) {
                 "show" -> need(1)
@@ -298,7 +301,11 @@ object OneiosRoot {
                 arg(0, DEC, "a versionCode")
                 args.getOrNull(1)?.let { if (it != "0" && it != "1") p += "switch: the tick is 0 or 1" }
                 args.getOrNull(2)?.let { if (it !in SESSION_MODES) p += "switch: the session mode is hosted or takeover" }
-                args.getOrNull(3)?.let { if (it !in ENGINES) p += "switch: the engine is xnu, ikernel or gunyah" }
+                args.getOrNull(3)?.let {
+                    if (it == OneiosSystem.AUTOMATIC_ENGINE) {
+                        if (args[2] != OneiosSystem.MODE_TAKEOVER) p += "switch: an automatic profile needs takeover"
+                    } else if (it !in ENGINES) p += "switch: the engine is xnu, ikernel or gunyah"
+                }
             }
             Verb.COREFP_PLACE -> {
                 // Either the fetched folder of the stage ($STAGE/corefp-fetch) as a single argument, or 1..64
@@ -483,7 +490,12 @@ data class OneiosStatus(
     val gunyahPrepareAvailable: Boolean = false,
     /** There is a Gunyah guest, or something a failed setup left, for [OneiosRoot.Verb.GUNYAH_RESET] to delete. */
     val gunyahFiles: Boolean = false,
+    /** The staged runtime's `host-info:` summary (from preflight or `xnuhost --host-info`), when available. */
+    val hostInfo: String? = null,
 ) {
+    /** True only when a runtime and image are staged and at least one session has booted and returned. */
+    val canSubmitDeviceTest: Boolean
+        get() = staged && runtime != null && image != null && lastReturn != null
     /**
      * One UI is already back and `oneios_return.sh` is only finishing Gate C's post-unlock stability check
      * (`control/state` is `returning`): not a live iOS session, so the UI waits/rechecks instead of showing
@@ -580,6 +592,7 @@ data class OneiosStatus(
                     "outcome" -> if (w.getOrNull(1) in setOf("inplace", "failsafe", "reboot")) {
                         s = s.copy(lastReturn = w[1], lastReturnDetail = rest(3))
                     }
+                    "host-info" -> s = s.copy(hostInfo = rest(1))
                     "ready" -> s = s.copy(ready = w.getOrNull(1) == "1", notReady = if (w.getOrNull(1) == "1") null else rest(2))
                 }
             }

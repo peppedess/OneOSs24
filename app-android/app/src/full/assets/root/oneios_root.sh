@@ -9,7 +9,7 @@
 # Arguments are fixed words, decimal numbers, lowercase hex and plain relative
 # paths only.
 #
-#   status                      read only: what is staged, Gunyah readiness, the session, whether
+#   status [ikernel-metal]      read only: what is staged, Gunyah readiness, the session, whether
 #                               a switch would start (oneios_switch.sh --check, quick: by the
 #                               files' ids, nothing hashed; the switch hashes)
 #   begin <runtime|image>       start staging one of them into <kind>.new
@@ -104,14 +104,16 @@
 #   storage clean <downloads|kernel-backup|ikernel|hosted-data>...
 #     Delete unfinished downloads and old caches, the replaced kernel backup, or unused engine data (ikernel only when
 #     Hosted XNU/Gunyah is selected; hosted-data only when iKernel/Gunyah is selected). Never deletes what is in use.
-#   switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel|gunyah]
+#   switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel|ikernel-metal|gunyah]
 #                               the preflight, then the session, detached, in
 #                               init's mount namespace (ack 1 = the
 #                               experimental tick; takeover = the Android
 #                               takeover's toggle, passed to the switch as
 #                               ONEIOS_SESSION_MODE=takeover; ikernel = native
 #                               iKernel engine, forces takeover and exports
-#                               ONEIOS_ENGINE=ikernel; gunyah = the Gunyah
+#                               ONEIOS_ENGINE=ikernel; ikernel-metal also
+#                               requires the automatic profile and hardware
+#                               graphics confirmation; gunyah = the Gunyah
 #                               runtime of OneiOS (by Cris), hosted, exports
 #                               ONEIOS_ENGINE=gunyah; hosted/xnu or omitted:
 #                               xnuhost.conf decides)
@@ -408,8 +410,28 @@ native_companion_present() {
     ' "$STAGE/runtime.sha256" 2>/dev/null
 }
 
+# Extracts the staged runtime's host-info summary (read-only) from preflight output
+# or, for older runtimes whose oneios_switch.sh did not print it, from bin/xnuhost --host-info.
+host_info_probe() { # <preflight-out>
+    hi=$(printf '%s\n' "$1" | sed -n -e 's/^Host profile: \(host-info: .*\)/\1/p' -e 's/^\(host-info: .*\)/\1/p' | head -n 1 | tr -d '\r' | cut -c1-400)
+    if [ -z "$hi" ]; then
+        xh="$STAGE/runtime/bin/xnuhost"
+        if runtime_bin_present bin/xnuhost && { [ -z "$T" ] || [ "$(head -c 2 "$xh" 2>/dev/null)" = '#!' ]; }; then
+            set -- "$xh" --host-info
+            for cf in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do
+                [ -f "$cf" ] && [ ! -L "$cf" ] && mine "$cf" && set -- "$@" --config "$cf"
+            done
+            hi=$("$@" 2>&1 </dev/null | sed -n 's/^\(host-info: .*\)/\1/p' | head -n 1 | tr -d '\r' | cut -c1-400)
+        fi
+    fi
+    [ -z "$hi" ] || say "@@RESULT host-info $hi"
+}
+
 do_status() {
-    [ $# -eq 0 ] || usage "status"
+    [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = ikernel-metal ]; } || usage "status [ikernel-metal]"
+    if [ "${1:-}" = ikernel-metal ]; then
+        export ONEIOS_REQUIRE_METAL=1 ONEIOS_ENGINE=ikernel ONEIOS_SESSION_MODE=takeover
+    fi
     if [ ! -d "$STAGE" ]; then
         say "@@RESULT stage none"
         say "@@OK status"
@@ -499,6 +521,7 @@ do_status() {
     runtime_bin_present bin/ikernel && ik_has=1
     runtime_bin_present bin/ikernel-gpuhost && ik_gpu=1
     ik_engine=$(conf_engine_read)
+    [ "${1:-}" != ikernel-metal ] || ik_engine=ikernel
     say "@@RESULT engine $ik_engine $ik_has $ik_gpu"
     if gunyah_ready; then say "@@RESULT gunyah 1"; else say "@@RESULT gunyah 0"; fi
     if [ -e "$T/dev/gunyah" ]; then say "@@RESULT gunyah-device 1"; else say "@@RESULT gunyah-device 0"; fi
@@ -545,6 +568,7 @@ do_status() {
     # Would a switch start now? The session script's own preflight, read only, by the files' ids (ONEIOS_CHECK_QUICK:
     # nothing hashed, an answer in a moment); the switch verb's preflight hashes every file as before.
     if [ "$ik_engine" = ikernel ] && { [ "$ik_has" = 0 ] || [ "$ik_gpu" = 0 ]; }; then
+        host_info_probe ""
         say "@@RESULT ready 0 iKernel needs a runtime with bin/ikernel and bin/ikernel-gpuhost"
     elif [ -f "$STAGE/oneios_switch.sh" ] && mine "$STAGE/oneios_switch.sh"; then
         if [ -n "$T" ]; then
@@ -561,12 +585,16 @@ do_status() {
                 out="PREFLIGHT REFUSED: no busybox at the root manager's paths"
             fi
         fi
+        host_info_probe "$out"
         why=$(printf '%s\n' "$out" | sed -n 's/^PREFLIGHT REFUSED: //p' | head -n 1 | cut -c1-400)
         if [ -n "$why" ]; then say "@@RESULT ready 0 $why"
+        elif [ "${1:-}" = ikernel-metal ] && ! confirms_auto_metal; then
+            say "@@RESULT ready 0 Automatic profiles require hardware Metal. Update the OneiOS runtime and check that host-device is auto."
         elif printf '%s\n' "$out" | grep -q -e '^PREFLIGHT OK$' -e '^TEST ROOT: stage checks passed'; then say "@@RESULT ready 1"
         else say "@@RESULT ready 0 the preflight gave no answer: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
         fi
     else
+        host_info_probe ""
         say "@@RESULT ready 0 OneiOS is not set up on this phone yet"
     fi
     say "@@OK status"
@@ -2412,15 +2440,31 @@ storage_clean() {
     say "@@OK storage"
 }
 
+# Older runtimes can launch iKernel without a hardware GPU. Only the verified
+# runtime's preflight can confirm that it enforces the automatic profile.
+confirms_auto_metal() {
+    printf '%s\n' "$out" | grep -Fqx 'Automatic profile: iKernel with hardware Metal required'
+}
+
+check_auto_metal() {
+    [ "$ENG_ARG" = ikernel-metal ] || return 0
+    confirms_auto_metal ||
+        refuse "Automatic profiles require hardware Metal. Update the OneiOS runtime and check that host-device is auto."
+}
+
 do_switch() {
-    [ $# -eq 2 ] || [ $# -eq 3 ] || [ $# -eq 4 ] || usage "switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel|gunyah]"
+    [ $# -eq 2 ] || [ $# -eq 3 ] || [ $# -eq 4 ] || usage "switch <versionCode> <ack> [hosted|takeover] [xnu|ikernel|ikernel-metal|gunyah]"
     # The Android takeover's toggle (docs/oneios.md, "Android takeover"): only takeover is passed on; hosted, or no
     # third word, passes nothing, so a session-mode= in xnuhost.conf still decides.
     SMODE=""
     case "${3:-hosted}" in hosted) ;; takeover) SMODE=takeover ;; *) usage "switch: the session mode is hosted or takeover" ;; esac
     ENG_ARG=""
     if [ $# -eq 4 ]; then
-        case "$4" in xnu|ikernel|gunyah) ENG_ARG=$4 ;; *) usage "switch: the engine is xnu, ikernel or gunyah" ;; esac
+        case "$4" in
+            ikernel-metal) [ "$SMODE" = takeover ] || refuse "an automatic profile needs takeover"; ENG_ARG=$4 ;;
+            xnu|ikernel|gunyah) ENG_ARG=$4 ;;
+            *) usage "switch: the engine is xnu, ikernel or gunyah" ;;
+        esac
     fi
     is_dec "$1" || usage "switch versionCode '$1'"
     case "$2" in 1) ;; *) refuse "the experimental tick was not given" ;; esac
@@ -2432,7 +2476,7 @@ do_switch() {
     if [ "$ENG_ARG" = gunyah ]; then
         ENGINE=gunyah
         SMODE=""
-    elif [ "$ENG_ARG" = ikernel ] || { [ -z "$ENG_ARG" ] && [ "$(conf_engine_read)" = ikernel ]; }; then
+    elif [ "$ENG_ARG" = ikernel-metal ] || [ "$ENG_ARG" = ikernel ] || { [ -z "$ENG_ARG" ] && [ "$(conf_engine_read)" = ikernel ]; }; then
         ENGINE=ikernel
         SMODE=takeover
         ikernel_bins_ok
@@ -2440,6 +2484,7 @@ do_switch() {
     # (Exported only for takeover / ikernel: a hosted XNU switch runs with exactly the environment it always had.)
     [ -z "$SMODE" ] || { ONEIOS_SESSION_MODE=$SMODE; export ONEIOS_SESSION_MODE; }
     [ -z "$ENGINE" ] || { ONEIOS_ENGINE=$ENGINE; export ONEIOS_ENGINE; }
+    [ "$ENG_ARG" != ikernel-metal ] || export ONEIOS_REQUIRE_METAL=1
     sync_runtime_scripts
     for f in oneios_switch.sh oneios_return.sh; do
         [ -f "$STAGE/$f" ] && mine "$STAGE/$f" || refuse "$f is not staged: set up again"
@@ -2448,6 +2493,7 @@ do_switch() {
         out=$(ONEIOS_TEST_ROOT="$T" sh "$STAGE/oneios_switch.sh" --check 2>&1)
         why=$(printf '%s\n' "$out" | sed -n 's/^PREFLIGHT REFUSED: //p' | head -n 1)
         [ -z "$why" ] || refuse "$why"
+        check_auto_metal
         refuse "test root: every stage check passed, nothing was started"
     fi
     find_bb
@@ -2463,6 +2509,7 @@ do_switch() {
     why=$(printf '%s\n' "$out" | sed -n 's/^PREFLIGHT REFUSED: //p' | head -n 1 | cut -c1-400)
     [ -z "$why" ] || refuse "$why"
     printf '%s\n' "$out" | grep -q '^PREFLIGHT OK$' || refuse "the preflight gave no answer: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+    check_auto_metal
     # The detached process repeats preflight and may prepare V54 for several minutes.
     # Tie the read-only log view to this attempt even if two launches share a second.
     attempt="$(date +%s).$$"
@@ -2479,6 +2526,7 @@ do_switch() {
     for v in $(env | sed -n 's/^\(ONEIOS_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
     [ -z "$SMODE" ] || { ONEIOS_SESSION_MODE=$SMODE; export ONEIOS_SESSION_MODE; }
     [ -z "$ENGINE" ] || { ONEIOS_ENGINE=$ENGINE; export ONEIOS_ENGINE; }
+    [ "$ENG_ARG" != ikernel-metal ] || export ONEIOS_REQUIRE_METAL=1
     # The app's versionCode (is_dec above), for xnuhost's versions: line (OneiOS docs/booter.md 2.9b).
     ONEIOS_APP_VERSION_CODE=$1; export ONEIOS_APP_VERSION_CODE
     (
