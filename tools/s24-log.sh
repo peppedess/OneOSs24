@@ -57,7 +57,7 @@ for t in $(ls -t /data/tombstones/tombstone_[0-9]* 2>/dev/null | grep -v "\.pb$"
   sed -n '/^backtrace:/,/^$/p' $t | head -n 30 | cut -c1-220
 done
 echo "== logcat crash"; logcat -b crash -d -t 120 2>/dev/null | cut -c1-260
-echo "== logcat fotocamera (le ultime righe del provider)"; logcat -b main,system -d 2>/dev/null | grep -iE "camera.provider|CamX|ExynosCamera|libexynoscamera|camera3|CameraProvider|SecCamera" | tail -n 60 | cut -c1-260
+echo "== logcat fotocamera (le ultime righe del provider)"; logcat -b main,system -d 2>/dev/null | grep -iE "camera.provider|CamX|ExynosCamera|libexynoscamera|camera3|CameraProvider|SecCamera|IRTA|Gyro|sensorndk|SensorManager" | tail -n 60 | cut -c1-260
 echo "== dmesg fotocamera"; dmesg 2>/dev/null | grep -iE "\[@\]|pablo|camera|csis|is_sensor|is-dvfs" | tail -n 60 | cut -c1-220
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1

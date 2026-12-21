@@ -3,7 +3,8 @@
 # Da Termux, non da root (chiede su da solo):
 #   curl -fsSL https://raw.githubusercontent.com/peppedess/OneOSs24/oneios/tools/s24-tutto.sh | sh
 # 1. legge la versione del runtime installato dall'app;
-# 2. installa l'ultima build xnuhost-s24-<versione>-N del fork (GPU, idle-poll, profilo S24 Exynos dentro xnuhost);
+# 2. installa l'ultima build xnuhost-s24-<versione>-N del fork (GPU, idle-poll, profilo S24 Exynos dentro xnuhost;
+#    ikernel-gpuhost e oneios-camera del fork nel runtime, con restamp);
 # 3. rimette il gpuaddon dell'ultima release mesa-s24-* (la Mesa per l'Xclipse);
 # 4. riscrive xnuhost.conf: toglie le righe che ora dà xnuhost e aggiunge quelle di s24/xnuhost-extra.conf del fork
 #    (le prove del momento, decise da Claude).
@@ -31,8 +32,9 @@ echo "xnuhost: $X"; echo "mesa:    $M"
 R=https://github.com/$FORK/releases/download/$X
 for f in xnuhost gpuctl SHA256SUMS; do curl -fsSL -o $f "$R/$f" || fail "download $f"; done
 curl -fsSL -o ikernel-gpuhost "$R/ikernel-gpuhost" 2>/dev/null || sed -i '/ikernel-gpuhost/d' SHA256SUMS
+curl -fsSL -o oneios-camera "$R/oneios-camera" 2>/dev/null || sed -i '/oneios-camera/d' SHA256SUMS
 # Solo i file scaricati qui: la build porta anche s24-bench, che scarica s24-bench.sh.
-grep -E " (xnuhost|gpuctl|ikernel-gpuhost)$" SHA256SUMS > SHA256SUMS.qui
+grep -E " (xnuhost|gpuctl|ikernel-gpuhost|oneios-camera)$" SHA256SUMS > SHA256SUMS.qui
 sha256sum -c SHA256SUMS.qui || fail "checksum di $X"
 su -c "cp $W/xnuhost /data/local/tmp/xnuhost-new && cp $W/gpuctl /data/local/tmp/gpuctl-new && \
 chmod 755 /data/local/tmp/xnuhost-new /data/local/tmp/gpuctl-new && sh /data/local/tmp/oneios-patch.sh" || fail "installazione di xnuhost"
@@ -44,6 +46,14 @@ if [ -s ikernel-gpuhost ]; then
   curl -fsSL -o s24-restamp.sh "$RAW/tools/s24-restamp.sh" || fail "download s24-restamp.sh"
   su -c "rm -f $G.orig; [ -f $O ] || cp -p $G $O; cat $W/ikernel-gpuhost > $G && sh $W/s24-restamp.sh bin/ikernel-gpuhost" || fail "installazione di ikernel-gpuhost"
   echo "ikernel-gpuhost: del fork"
+fi
+
+# 2c. oneios-camera del fork (il giroscopio finto per libIRTA); l originale salvato una volta, poi il restamp
+K=$S/runtime/bin/oneios-camera; KO=/data/local/tmp/oneios-camera.orig
+if [ -s oneios-camera ]; then
+  [ -s s24-restamp.sh ] || curl -fsSL -o s24-restamp.sh "$RAW/tools/s24-restamp.sh" || fail "download s24-restamp.sh"
+  su -c "[ -f $KO ] || cp -p $K $KO; cat $W/oneios-camera > $K && sh $W/s24-restamp.sh bin/oneios-camera" || fail "installazione di oneios-camera"
+  echo "oneios-camera: del fork"
 fi
 
 # 3. gpuaddon: solo per il motore hosted XNU, e solo se chiesto (S24_ADDON=1). Con iKernel non serve, e la Mesa

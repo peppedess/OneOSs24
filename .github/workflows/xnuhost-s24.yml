@@ -2,7 +2,9 @@
 #   - il guest vede DRM 3.49 (il Mesa di iOS rifiuta il 3.42 del kernel Samsung);
 #   - ram-heap: la user fence del guest passa da un BO host di una pagina (amdgpu la accetta solo così);
 #   - GFX 11.0 al guest solo se richiesto (ONEIOS_GPU_AMDGPU_GUEST_GFX): sull S24 non ha risolto il crash e i draw non finivano.
-# Pubblica xnuhost e gpuctl (statici, strippati) come prerelease xnuhost-s24-<tag>-<run>.
+#   - oneios-camera: il sostituto di ISensorManager offre un giroscopio fermo dove c'è libIRTA.so (AWB Exynos).
+# Pubblica xnuhost e gpuctl (statici, strippati), ikernel-gpuhost e oneios-camera (dinamici) come prerelease
+# xnuhost-s24-<tag>-<run>.
 name: xnuhost S24
 
 on:
@@ -84,6 +86,15 @@ jobs:
           CC_aarch64_linux_android="$T/aarch64-linux-android30-clang" AR_aarch64_linux_android="$T/llvm-ar" \
             cargo build --release --locked --target aarch64-linux-android --bin ikernel-gpuhost
 
+      - name: Build oneios-camera (dinamico, Android API 30, come la release)
+        working-directory: oneios/runtime
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+          CARGO_TARGET_DIR: target/android-dynamic
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-linux-android -p onecamera --bin oneios-camera
+
       - name: Build s24-bench (statico, lettore dei bench/*.seq sul telefono)
         env:
           T: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
@@ -101,6 +112,8 @@ jobs:
           "$S" -o out/xnuhost "$B/xnuhost"
           "$S" -o out/gpuctl "$B/gpuctl"
           "$S" -o out/ikernel-gpuhost oneios/runtime/ikernel-gpuhost/target/aarch64-linux-android/release/ikernel-gpuhost
+          "$S" -o out/oneios-camera oneios/runtime/target/android-dynamic/aarch64-linux-android/release/oneios-camera
+          strings out/oneios-camera | grep -q "a gyroscope at rest (libIRTA)" || { echo "patch giroscopio assente"; exit 1; }
           strings out/ikernel-gpuhost | grep -q ", asked " || { echo "patch gpuhost assente"; exit 1; }
           strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
           strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
@@ -109,8 +122,8 @@ jobs:
           case "$TAG" in v0.1.9[0-6]) ;; *)  strings out/xnuhost | grep -q "idle polling" || { echo "patch idle-poll assente"; exit 1; };; esac
           case "$TAG" in v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "One UI's layers gone" && strings out/xnuhost | grep -q ONEIOS_SCANOUT_PITCH && strings out/xnuhost | grep -q "s24 reclaim" || { echo "patch Exynos assente"; exit 1; };; esac
           strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
-          file out/xnuhost out/gpuctl out/ikernel-gpuhost out/s24-bench
-          (cd out && sha256sum xnuhost gpuctl ikernel-gpuhost s24-bench > SHA256SUMS && cat SHA256SUMS)
+          file out/xnuhost out/gpuctl out/ikernel-gpuhost out/oneios-camera out/s24-bench
+          (cd out && sha256sum xnuhost gpuctl ikernel-gpuhost oneios-camera s24-bench > SHA256SUMS && cat SHA256SUMS)
 
       - name: Prerelease
         env:
@@ -118,6 +131,6 @@ jobs:
         run: |
           set -euo pipefail
           t="xnuhost-s24-${TAG#v}-${{ github.run_number }}"
-          gh release create "$t" out/xnuhost out/gpuctl out/ikernel-gpuhost out/s24-bench out/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+          gh release create "$t" out/xnuhost out/gpuctl out/ikernel-gpuhost out/oneios-camera out/s24-bench out/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --prerelease --target "$GITHUB_SHA" --title "xnuhost S24 per OneiOS $TAG (#${{ github.run_number }})" \
-            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch: DRM 3.49 per il guest (GFX 11.0 solo con ONEIOS_GPU_AMDGPU_GUEST_GFX), user fence in un BO host di una pagina (ram-heap)."
+            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch: DRM 3.49 per il guest (GFX 11.0 solo con ONEIOS_GPU_AMDGPU_GUEST_GFX), user fence in un BO host di una pagina (ram-heap); oneios-camera col giroscopio finto per libIRTA."

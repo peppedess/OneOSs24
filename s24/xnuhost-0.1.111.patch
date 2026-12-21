@@ -1,3 +1,586 @@
+diff --git a/runtime/bridges/camera/README.md b/runtime/bridges/camera/README.md
+index 1c0993b1..d84da80f 100644
+--- a/runtime/bridges/camera/README.md
++++ b/runtime/bridges/camera/README.md
+@@ -101,7 +101,7 @@ tests/host.sh               # the whole workspace; CI runs it
+ |---|---|
+ | `helper.rs` -> `bin/oneios-camera.rs` -> `oneios-camera` | the helper process: xnuhost is static, Android's camera libraries are shared, so (like `oneios-audio`) a small dynamic executable opens the camera. It holds a camera only between START and STOP |
+ | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
+-| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
++| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs`, `backend_hal/aidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), the AIDL `ISensorManager/default` stand-in (no sensors, or, where the vendor ships `libIRTA.so` as the Galaxy S24 Exynos does, a gyroscope at rest whose `IEventQueue` accepts `enableSensor`: `aidl_sensor.rs`, as its AWB task aborts the provider without one), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
+ | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
+ | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
+ | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
+diff --git a/runtime/bridges/camera/backend_hal.rs b/runtime/bridges/camera/backend_hal.rs
+index 350ce5fc..7e2caaad 100644
+--- a/runtime/bridges/camera/backend_hal.rs
++++ b/runtime/bridges/camera/backend_hal.rs
+@@ -2061,6 +2061,8 @@ impl StartBackoff {
+     }
+ }
+ 
++#[cfg(any(target_os = "android", test))]
++pub(crate) mod aidl_sensor;
+ pub(crate) mod hidl_sensor;
+ 
+ #[cfg(target_os = "android")]
+@@ -3615,4 +3617,73 @@ pub(crate) mod tests {
+         assert_eq!(still_fps_range(&[]), None);
+         assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
+     }
++
++    #[test]
++    fn the_sensor_stand_in_lists_the_gyroscope_it_hands_out() {
++        use super::aidl_sensor::*;
++        let mut one = Fake::default();
++        put_gyroscope(&mut one);
++        let mut list = Fake::default();
++        put_sensor_list(&mut list);
++        // libsensorndkbridge matches getDefaultSensor's answer against the list's entries field by field
++        assert_eq!(&list.data[4..], &one.data[..]);
++        list.rewind();
++        assert_eq!(list.read_i32(), Some(1));
++        let end = get_begin(&mut list).unwrap();
++        assert_eq!(list.read_i32(), Some(GYRO_HANDLE));
++        assert_eq!(list.read_string().as_deref(), Some(GYRO_NAME));
++        assert_eq!(list.read_string().as_deref(), Some(GYRO_VENDOR));
++        assert_eq!(list.read_i32(), Some(1));
++        assert_eq!(list.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
++        assert_eq!(list.read_string().as_deref(), Some(GYRO_TYPE_STRING));
++        let f = |p: &mut Fake| p.read_i32().map(|v| f32::from_bits(v as u32));
++        assert_eq!(f(&mut list), Some(GYRO_MAX_RANGE));
++        assert_eq!(f(&mut list), Some(GYRO_RESOLUTION));
++        assert_eq!(f(&mut list), Some(GYRO_POWER_MA));
++        assert_eq!(list.read_i32(), Some(GYRO_MIN_DELAY_US));
++        assert_eq!((list.read_i32(), list.read_i32()), (Some(0), Some(0)));
++        assert_eq!(list.read_string().as_deref(), Some(""));
++        assert_eq!(list.read_i32(), Some(GYRO_MAX_DELAY_US));
++        assert_eq!(list.read_i32(), Some(GYRO_FLAGS));
++        assert_eq!(list.position(), end); // fifteen fields, nothing after them
++    }
++
++    #[test]
++    fn the_sensor_stand_in_sends_a_gyroscope_at_rest() {
++        use super::aidl_sensor::*;
++        let mut p = Fake::default();
++        put_gyro_event(&mut p, 123_456_789);
++        p.rewind();
++        let end = get_begin(&mut p).unwrap();
++        assert_eq!(p.read_i64(), Some(123_456_789));
++        assert_eq!(p.read_i32(), Some(GYRO_HANDLE));
++        assert_eq!(p.read_i32(), Some(SENSOR_TYPE_GYROSCOPE));
++        assert_eq!((p.read_i32(), p.read_i32()), (Some(1), Some(PAYLOAD_VEC3)));
++        let vec3_end = get_begin(&mut p).unwrap();
++        for _ in 0..3 {
++            assert_eq!(p.read_i32(), Some(0));
++        }
++        assert_eq!(p.read_i32(), Some(SENSOR_STATUS_ACCURACY_HIGH));
++        assert_eq!(p.position(), vec3_end);
++        assert_eq!(p.position(), end);
++        // 1 and size; timestamp, handle, type; the union (1, tag); Vec3 (1, size, x, y, z, status)
++        assert_eq!(end, 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 3 * 4 + 4);
++    }
++
++    #[test]
++    fn the_sensor_stand_in_reads_enable_and_bounds_its_rate() {
++        use super::aidl_sensor::*;
++        use std::time::Duration;
++        let mut p = Fake::default();
++        p.write_i32(GYRO_HANDLE);
++        p.write_i32(2_500);
++        p.write_i64(0);
++        p.rewind();
++        assert_eq!(read_enable(&mut p), Some((GYRO_HANDLE, 2_500, 0)));
++        assert_eq!(read_enable(&mut p), None);
++        assert_eq!(event_period(0), Duration::from_millis(5));
++        assert_eq!(event_period(2_500), Duration::from_millis(5));
++        assert_eq!(event_period(20_000), Duration::from_millis(20));
++        assert_eq!(event_period(10_000_000), Duration::from_millis(200));
++    }
+ }
+diff --git a/runtime/bridges/camera/backend_hal/aidl_sensor.rs b/runtime/bridges/camera/backend_hal/aidl_sensor.rs
+new file mode 100644
+index 00000000..f18dcb9a
+--- /dev/null
++++ b/runtime/bridges/camera/backend_hal/aidl_sensor.rs
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: MIT
++//! The parcels of the AIDL `android.frameworks.sensorservice.ISensorManager/default` stand-in's gyroscope.
++//!
++//! In a takeover session `system_server` is stopped, so nothing serves the framework's sensor service and the stand-in
++//! (`ffi::stand_in_sensor_manager`) answers it. Exynos vendor camera HALs that ship `libIRTA.so` (Galaxy S24 Exynos
++//! SM-S921B, Exynos 2400) open a gyroscope for their AWB task through `libexynos_sensor_interface.so` →
++//! `ASensorManager` → `libsensorndkbridge.so` → this service, and abort the provider on the first capture request
++//! (`[CreateGyro] g_gyroLibHandle->Enable() failed`) when there is none. For them the stand-in lists one gyroscope,
++//! hands out an `IEventQueue` that accepts `enableSensor` / `disableSensor`, and sends still (all-zero) readings to the
++//! queue's callback at the asked rate.
++//!
++//! Layouts are the NDK AIDL back end's (see the parent module): frameworks/hardware/interfaces/sensorservice/aidl
++//! (`ISensorManager`, `IEventQueue`, `IEventQueueCallback`, V1) and hardware/interfaces/sensors/aidl (`SensorInfo`,
++//! `Event`). `libsensorndkbridge` matches `getDefaultSensor`'s answer against `getSensorList`'s field by field, so
++//! both are written by [`put_gyroscope`].
++// On a host only the tests use it (`ffi`, its user, is Android's).
++#![cfg_attr(not(target_os = "android"), allow(dead_code))]
++
++use super::{put_begin, put_end, Parcel};
++use std::time::Duration;
++
++pub const SENSOR_MANAGER: &str = "android.frameworks.sensorservice.ISensorManager";
++pub const EVENT_QUEUE: &str = "android.frameworks.sensorservice.IEventQueue";
++pub const EVENT_QUEUE_CALLBACK: &str = "android.frameworks.sensorservice.IEventQueueCallback";
++
++/// The vendor library whose AWB task needs a gyroscope: its presence turns the stand-in's gyroscope on.
++pub const IRTA_LIBRARY: &str = "/vendor/lib64/libIRTA.so";
++
++/// `ISensorManager` methods, by their place in the interface (transaction = FIRST_CALL_TRANSACTION + place).
++pub const SM_CREATE_ASHMEM_DIRECT_CHANNEL: u32 = 0;
++pub const SM_CREATE_EVENT_QUEUE: u32 = 1;
++pub const SM_CREATE_GRALLOC_DIRECT_CHANNEL: u32 = 2;
++pub const SM_GET_DEFAULT_SENSOR: u32 = 3;
++pub const SM_GET_SENSOR_LIST: u32 = 4;
++/// `IEventQueue` methods.
++pub const EQ_DISABLE_SENSOR: u32 = 0;
++pub const EQ_ENABLE_SENSOR: u32 = 1;
++/// `oneway IEventQueueCallback::onEvent(in Event event)`.
++pub const CB_ON_EVENT: u32 = 0;
++
++/// `ISensorManager::RESULT_*` (service-specific errors).
++pub const RESULT_NOT_EXIST: i32 = 1;
++pub const RESULT_NO_MEMORY: i32 = 2;
++pub const RESULT_BAD_VALUE: i32 = 5;
++
++/// `android.hardware.sensors.SensorType.GYROSCOPE`.
++pub const SENSOR_TYPE_GYROSCOPE: i32 = 4;
++/// The stand-in gyroscope's handle (any value: the HAL gets it from the list).
++pub const GYRO_HANDLE: i32 = 0x0001_0004;
++pub const GYRO_NAME: &str = "OneiOS stand-in gyroscope";
++pub const GYRO_VENDOR: &str = "OneiOS";
++pub const GYRO_TYPE_STRING: &str = "android.sensor.gyroscope";
++/// rad/s: ±2000 dps, a phone gyroscope's usual range.
++pub const GYRO_MAX_RANGE: f32 = 34.906_6;
++pub const GYRO_RESOLUTION: f32 = 0.001_065_3;
++/// mA.
++pub const GYRO_POWER_MA: f32 = 0.5;
++/// 400 Hz at most, 5 Hz at least (`SensorInfo.minDelayUs` / `maxDelayUs`).
++pub const GYRO_MIN_DELAY_US: i32 = 2_500;
++pub const GYRO_MAX_DELAY_US: i32 = 200_000;
++/// `SENSOR_FLAG_BITS_CONTINUOUS_MODE`, not a wake-up sensor.
++pub const GYRO_FLAGS: i32 = 0;
++
++/// `Event.EventPayload`'s `vec3` (union tag 0) and `SensorStatus.ACCURACY_HIGH` (a byte enum, an int32 on the wire).
++pub const PAYLOAD_VEC3: i32 = 0;
++pub const SENSOR_STATUS_ACCURACY_HIGH: i32 = 3;
++
++/// The stand-in sends no faster than 200 Hz, whatever is asked: the readings are all zero anyway.
++pub const EVENT_MIN_PERIOD_US: i32 = 5_000;
++
++fn put_f32(p: &mut impl Parcel, v: f32) {
++    // AParcel_writeFloat writes the float's four bytes, as an int32 of the same bits.
++    p.write_i32(v.to_bits() as i32);
++}
++
++/// `android.hardware.sensors.SensorInfo` of the stand-in gyroscope (a parcelable: 1, its size, the fields).
++pub fn put_gyroscope(p: &mut impl Parcel) {
++    let start = put_begin(p);
++    p.write_i32(GYRO_HANDLE); // sensorHandle
++    p.write_string(GYRO_NAME); // name
++    p.write_string(GYRO_VENDOR); // vendor
++    p.write_i32(1); // version
++    p.write_i32(SENSOR_TYPE_GYROSCOPE); // type
++    p.write_string(GYRO_TYPE_STRING); // typeAsString
++    put_f32(p, GYRO_MAX_RANGE); // maxRange
++    put_f32(p, GYRO_RESOLUTION); // resolution
++    put_f32(p, GYRO_POWER_MA); // power
++    p.write_i32(GYRO_MIN_DELAY_US); // minDelayUs
++    p.write_i32(0); // fifoReservedEventCount
++    p.write_i32(0); // fifoMaxEventCount
++    p.write_string(""); // requiredPermission
++    p.write_i32(GYRO_MAX_DELAY_US); // maxDelayUs
++    p.write_i32(GYRO_FLAGS); // flags
++    put_end(p, start);
++}
++
++/// `SensorInfo[] getSensorList()`'s value: the gyroscope alone.
++pub fn put_sensor_list(p: &mut impl Parcel) {
++    p.write_i32(1);
++    put_gyroscope(p);
++}
++
++/// `android.hardware.sensors.Event` of the gyroscope at rest: `timestamp` (CLOCK_BOOTTIME ns), the handle, the type,
++/// and the `vec3` payload (0, 0, 0 rad/s, accuracy high).
++pub fn put_gyro_event(p: &mut impl Parcel, timestamp_ns: i64) {
++    let start = put_begin(p);
++    p.write_i64(timestamp_ns);
++    p.write_i32(GYRO_HANDLE);
++    p.write_i32(SENSOR_TYPE_GYROSCOPE);
++    p.write_i32(1); // the union, not null
++    p.write_i32(PAYLOAD_VEC3);
++    let vec3 = put_begin(p);
++    for _ in 0..3 {
++        put_f32(p, 0.0);
++    }
++    p.write_i32(SENSOR_STATUS_ACCURACY_HIGH);
++    put_end(p, vec3);
++    put_end(p, start);
++}
++
++/// `IEventQueue::enableSensor(int sensorHandle, int samplingPeriodUs, long maxBatchReportLatencyUs)`'s arguments.
++pub fn read_enable(p: &mut impl Parcel) -> Option<(i32, i32, i64)> {
++    Some((p.read_i32()?, p.read_i32()?, p.read_i64()?))
++}
++
++/// How often the stand-in sends a reading for an asked sampling period (0 or less: as fast as it sends).
++pub fn event_period(sampling_us: i32) -> Duration {
++    let us = sampling_us.clamp(EVENT_MIN_PERIOD_US, GYRO_MAX_DELAY_US);
++    Duration::from_micros(us as u64)
++}
+diff --git a/runtime/bridges/camera/backend_hal/ffi.rs b/runtime/bridges/camera/backend_hal/ffi.rs
+index edaf91e6..e6fa565d 100644
+--- a/runtime/bridges/camera/backend_hal/ffi.rs
++++ b/runtime/bridges/camera/backend_hal/ffi.rs
+@@ -1145,11 +1145,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
+ /// The framework's sensor service, which Samsung's vendor camera provider (`sec-camera-provider`) blocks waiting
+ /// for inside `configureStreams` (PR #291, 2026-12-09 / Boot #20 root cause: `system_server` is stopped in a
+ /// takeover session so nothing serves `ISensorManager/default`, hanging `configureStreams` forever).
+-const SENSOR_MANAGER: &str = "android.frameworks.sensorservice.ISensorManager";
+-/// `ISensorManager::RESULT_NOT_EXIST`: tells the HAL there are no framework sensors so it streams immediately.
+-const SENSOR_RESULT_NOT_EXIST: i32 = 1;
+-const GET_INTERFACE_VERSION: u32 = 0x00ff_fffe;
+-const GET_INTERFACE_HASH: u32 = 0x00ff_ffff;
++/// The parcels of its gyroscope (Exynos `libIRTA.so` HALs) are `aidl_sensor`'s.
++const SENSOR_MANAGER: &str = aidl_sensor::SENSOR_MANAGER;
+ static SENSOR_STAND_IN: AtomicUsize = AtomicUsize::new(0);
+ static CAMERASERVER_STOPPED: AtomicBool = AtomicBool::new(false);
+ 
+@@ -1179,26 +1176,297 @@ pub fn restore_cameraserver() {
+     }
+ }
+ 
+-extern "C" fn sensor_manager_transact(_: *mut AIBinder, code: u32, _: *const AParcel, out: *mut AParcel) -> i32 {
+-    // SAFETY: reply parcel supplied by libbinder_ndk; every AStatus is deleted right after writing.
++/// Whether the stand-in offers its gyroscope: the vendor has `libIRTA.so`, whose AWB task aborts the provider
++/// without one (Galaxy S24 Exynos). Elsewhere the stand-in has no sensors, as before.
++fn stand_in_has_gyroscope() -> bool {
++    static GYRO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *GYRO.get_or_init(|| std::path::Path::new(aidl_sensor::IRTA_LIBRARY).exists())
++}
++
++/// `AIBinder_markVintfStability`, kept by [`stand_in_sensor_manager`] for the event queues it hands out.
++static SENSOR_VINTF: AtomicUsize = AtomicUsize::new(0);
++
++fn reply_service_error(out: *mut AParcel, code: i32) -> i32 {
++    // SAFETY: reply parcel supplied by libbinder_ndk; the status is deleted right after writing.
+     unsafe {
+-        if code == GET_INTERFACE_VERSION || code == GET_INTERFACE_HASH {
+-            let ok = AStatus_newOk();
+-            AParcel_writeStatusHeader(out, ok);
+-            AStatus_delete(ok);
+-            return if code == GET_INTERFACE_VERSION {
+-                AParcel_writeInt32(out, 1)
+-            } else {
+-                AParcel_writeString(out, c"notfrozen".as_ptr(), 9)
+-            };
+-        }
+-        let status = AStatus_fromServiceSpecificError(SENSOR_RESULT_NOT_EXIST);
++        let status = AStatus_fromServiceSpecificError(code);
+         let rc = AParcel_writeStatusHeader(out, status);
+         AStatus_delete(status);
+         rc
+     }
+ }
+ 
++/// One `IEventQueue` handed out: its binder and the client's `IEventQueueCallback` (our references), whether the
++/// gyroscope is on in it, and the asked sampling period.
++struct GyroQueue {
++    queue: usize,
++    callback: usize,
++    events: bool,
++    on: Arc<AtomicBool>,
++    period_us: Arc<std::sync::atomic::AtomicI32>,
++    sender: bool,
++}
++
++static GYRO_QUEUES: Mutex<Vec<GyroQueue>> = Mutex::new(Vec::new());
++
++fn gyro_queues() -> MutexGuard<'static, Vec<GyroQueue>> {
++    GYRO_QUEUES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The `IEventQueue` and `IEventQueueCallback` classes, defined once.
++fn sensor_classes() -> Option<(usize, usize)> {
++    static CLASSES: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
++    *CLASSES.get_or_init(|| {
++        let queue = CString::new(aidl_sensor::EVENT_QUEUE).unwrap();
++        let callback = CString::new(aidl_sensor::EVENT_QUEUE_CALLBACK).unwrap();
++        // SAFETY: NUL-terminated descriptors and valid callbacks; classes live for the process's lifetime.
++        let (queue, callback) = unsafe {
++            (
++                AIBinder_Class_define(queue.as_ptr(), class_create, class_destroy, event_queue_transact),
++                AIBinder_Class_define(callback.as_ptr(), class_create, class_destroy, no_transact),
++            )
++        };
++        (!queue.is_null() && !callback.is_null()).then_some((queue as usize, callback as usize))
++    })
++}
++
++/// `createEventQueue(in IEventQueueCallback callback)`: a new `IEventQueue` (VINTF, as the client is a vendor
++/// process), or None.
++fn create_gyro_queue(p: &mut AParcelRef) -> Option<*mut AIBinder> {
++    let callback = p.read_binder()?;
++    let Some((queue_class, callback_class)) = sensor_classes() else {
++        // SAFETY: the reference read above.
++        unsafe { AIBinder_decStrong(callback) };
++        return None;
++    };
++    // SAFETY: a class defined above; the binder lives in GYRO_QUEUES for the helper's life.
++    let queue = unsafe { AIBinder_new(queue_class as *const AIBinderClass, null_mut()) };
++    if queue.is_null() {
++        // SAFETY: the reference read above.
++        unsafe { AIBinder_decStrong(callback) };
++        return None;
++    }
++    let vintf = SENSOR_VINTF.load(Ordering::Relaxed);
++    if vintf != 0 {
++        // SAFETY: AIBinder_markVintfStability stored by stand_in_sensor_manager.
++        let vintf: MarkVintf = unsafe { std::mem::transmute::<usize, MarkVintf>(vintf) };
++        vintf(queue);
++    }
++    // SAFETY: a live remote binder and a class of ours; false when it is not an IEventQueueCallback.
++    let events = unsafe { AIBinder_associateClass(callback, callback_class as *const AIBinderClass) };
++    let mut queues = gyro_queues();
++    queues.push(GyroQueue {
++        queue: queue as usize,
++        callback: callback as usize,
++        events,
++        on: Arc::new(AtomicBool::new(false)),
++        period_us: Arc::new(std::sync::atomic::AtomicI32::new(aidl_sensor::GYRO_MAX_DELAY_US)),
++        sender: false,
++    });
++    cam_log!(
++        "hal: sensor stand-in: event queue {} for the gyroscope ({})",
++        queues.len(),
++        if events { "readings at rest are sent" } else { "the callback is not an IEventQueueCallback: no readings" }
++    );
++    flush_stderr();
++    Some(queue)
++}
++
++fn boottime_ns() -> i64 {
++    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++    // SAFETY: a valid timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
++    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
++}
++
++/// `oneway onEvent(in Event event)` with one reading at rest; the binder status.
++fn send_gyro_event(callback: *mut AIBinder) -> i32 {
++    const FLAG_ONEWAY: u32 = 1;
++    let (mut input, mut output) = (null_mut(), null_mut());
++    // SAFETY: a live binder associated with the callback class; transact takes `input`, `output` is ours.
++    unsafe {
++        let mut rc = AIBinder_prepareTransaction(callback, &mut input);
++        if rc == STATUS_OK {
++            aidl_sensor::put_gyro_event(&mut AParcelRef(input), boottime_ns());
++            rc = AIBinder_transact(
++                callback,
++                FIRST_CALL_TRANSACTION + aidl_sensor::CB_ON_EVENT,
++                &mut input,
++                &mut output,
++                FLAG_ONEWAY,
++            );
++        }
++        if !input.is_null() {
++            AParcel_delete(input);
++        }
++        if !output.is_null() {
++            AParcel_delete(output);
++        }
++        rc
++    }
++}
++
++/// The thread that sends readings at rest to one queue's callback while the gyroscope is on in it; it ends, and
++/// drops the queue, when the client is gone.
++fn start_gyro_sender(queue: usize, callback: usize, on: Arc<AtomicBool>, period_us: Arc<std::sync::atomic::AtomicI32>) {
++    // Readings refused in a row before the thread gives up on them (the queue itself stays and still answers).
++    const REFUSED_LIMIT: u32 = 100;
++    let spawned = std::thread::Builder::new().name("cam-gyro".into()).spawn(move || {
++        let mut refused = 0u32;
++        loop {
++            if !on.load(Ordering::Relaxed) {
++                std::thread::sleep(Duration::from_millis(50));
++                continue;
++            }
++            let rc = send_gyro_event(callback as *mut AIBinder);
++            if rc == STATUS_DEAD_OBJECT {
++                let mut queues = gyro_queues();
++                queues.retain(|q| q.queue != queue);
++                drop(queues);
++                // SAFETY: our two references, taken in create_gyro_queue; the queue is no longer listed.
++                unsafe {
++                    AIBinder_decStrong(callback as *mut AIBinder);
++                    AIBinder_decStrong(queue as *mut AIBinder);
++                }
++                cam_log!("hal: sensor stand-in: the gyroscope's client is gone (its queue is dropped)");
++                flush_stderr();
++                return;
++            }
++            if rc == STATUS_OK {
++                refused = 0;
++            } else {
++                refused += 1;
++                if refused == 1 || refused == REFUSED_LIMIT {
++                    cam_log!(
++                        "hal: sensor stand-in: a gyroscope reading was refused (binder status {rc}){}",
++                        if refused == REFUSED_LIMIT { ": no more readings are sent" } else { "" }
++                    );
++                    flush_stderr();
++                }
++                if refused == REFUSED_LIMIT {
++                    return;
++                }
++            }
++            std::thread::sleep(aidl_sensor::event_period(period_us.load(Ordering::Relaxed)));
++        }
++    });
++    if spawned.is_err() {
++        cam_log!("hal: sensor stand-in: no thread for the gyroscope's readings");
++        flush_stderr();
++    }
++}
++
++/// `IEventQueue`: `enableSensor` / `disableSensor` of the gyroscope answer OK (and turn its readings on and off).
++extern "C" fn event_queue_transact(binder: *mut AIBinder, code: u32, input: *const AParcel, out: *mut AParcel) -> i32 {
++    let mut p = AParcelRef(input.cast_mut());
++    match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
++        aidl_sensor::EQ_ENABLE_SENSOR => {
++            let Some((handle, sampling_us, _batch)) = aidl_sensor::read_enable(&mut p) else {
++                return reply_service_error(out, aidl_sensor::RESULT_BAD_VALUE);
++            };
++            if handle != aidl_sensor::GYRO_HANDLE {
++                return reply_service_error(out, aidl_sensor::RESULT_BAD_VALUE);
++            }
++            let mut start = None;
++            let mut queues = gyro_queues();
++            if let Some(q) = queues.iter_mut().find(|q| q.queue == binder as usize) {
++                q.period_us.store(sampling_us, Ordering::Relaxed);
++                q.on.store(true, Ordering::Relaxed);
++                if q.events && !q.sender {
++                    q.sender = true;
++                    start = Some((q.queue, q.callback, q.on.clone(), q.period_us.clone()));
++                }
++            }
++            drop(queues);
++            cam_log!("hal: sensor stand-in: gyroscope on (sampling {sampling_us} us)");
++            flush_stderr();
++            if let Some((queue, callback, on, period_us)) = start {
++                start_gyro_sender(queue, callback, on, period_us);
++            }
++            reply_ok(out);
++        }
++        aidl_sensor::EQ_DISABLE_SENSOR => {
++            let handle = p.read_i32();
++            if handle != Some(aidl_sensor::GYRO_HANDLE) {
++                return reply_service_error(out, aidl_sensor::RESULT_BAD_VALUE);
++            }
++            if let Some(q) = gyro_queues().iter().find(|q| q.queue == binder as usize) {
++                q.on.store(false, Ordering::Relaxed);
++            }
++            cam_log!("hal: sensor stand-in: gyroscope off");
++            flush_stderr();
++            reply_ok(out);
++        }
++        METHOD_INTERFACE_VERSION => {
++            reply_ok(out);
++            AParcelRef(out).write_i32(1);
++        }
++        METHOD_INTERFACE_HASH => {
++            reply_ok(out);
++            AParcelRef(out).write_string("notfrozen");
++        }
++        _ => return STATUS_UNKNOWN_TRANSACTION,
++    }
++    STATUS_OK
++}
++
++/// `ISensorManager/default`: no sensors (RESULT_NOT_EXIST, so the HAL streams at once), or, where the vendor has
++/// `libIRTA.so`, the gyroscope (`aidl_sensor`).
++extern "C" fn sensor_manager_transact(_: *mut AIBinder, code: u32, input: *const AParcel, out: *mut AParcel) -> i32 {
++    let method = code.wrapping_sub(FIRST_CALL_TRANSACTION);
++    match method {
++        METHOD_INTERFACE_VERSION => {
++            reply_ok(out);
++            AParcelRef(out).write_i32(1);
++            return STATUS_OK;
++        }
++        METHOD_INTERFACE_HASH => {
++            reply_ok(out);
++            AParcelRef(out).write_string("notfrozen");
++            return STATUS_OK;
++        }
++        aidl_sensor::SM_CREATE_ASHMEM_DIRECT_CHANNEL
++        | aidl_sensor::SM_CREATE_EVENT_QUEUE
++        | aidl_sensor::SM_CREATE_GRALLOC_DIRECT_CHANNEL
++        | aidl_sensor::SM_GET_DEFAULT_SENSOR
++        | aidl_sensor::SM_GET_SENSOR_LIST => {}
++        _ => return STATUS_UNKNOWN_TRANSACTION,
++    }
++    if !stand_in_has_gyroscope() {
++        return reply_service_error(out, aidl_sensor::RESULT_NOT_EXIST);
++    }
++    let mut p = AParcelRef(input.cast_mut());
++    match method {
++        aidl_sensor::SM_GET_SENSOR_LIST => {
++            static LOGGED: AtomicBool = AtomicBool::new(false);
++            if !LOGGED.swap(true, Ordering::Relaxed) {
++                cam_log!("hal: sensor stand-in: the sensor list (a gyroscope) was asked");
++                flush_stderr();
++            }
++            reply_ok(out);
++            aidl_sensor::put_sensor_list(&mut AParcelRef(out));
++        }
++        aidl_sensor::SM_GET_DEFAULT_SENSOR => {
++            let kind = p.read_i32();
++            if kind != Some(aidl_sensor::SENSOR_TYPE_GYROSCOPE) {
++                return reply_service_error(out, aidl_sensor::RESULT_NOT_EXIST);
++            }
++            reply_ok(out);
++            aidl_sensor::put_gyroscope(&mut AParcelRef(out));
++        }
++        aidl_sensor::SM_CREATE_EVENT_QUEUE => match create_gyro_queue(&mut p) {
++            Some(queue) => {
++                reply_ok(out);
++                AParcelRef(out).write_binder(queue);
++            }
++            None => return reply_service_error(out, aidl_sensor::RESULT_NO_MEMORY),
++        },
++        // Direct channels (ashmem, gralloc): none.
++        _ => return reply_service_error(out, aidl_sensor::RESULT_NOT_EXIST),
++    }
++    STATUS_OK
++}
++
+ /// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
+ /// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
+ /// `ICameraProvider`) is immediately recognized as dead.
+@@ -1284,6 +1552,7 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+             flush_stderr();
+         }
+         stop_cameraserver_for_session();
++        SENSOR_VINTF.store(vintf as usize, Ordering::Relaxed);
+         if let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") {
+             // SAFETY: platform function by its C signature; the class and binder live for the helper process's life.
+             let status = unsafe {
+@@ -1308,7 +1577,8 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+                 status
+             };
+             cam_log!(
+-                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with no sensors {} (status {status})",
++                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with {} {} (status {status})",
++                if stand_in_has_gyroscope() { "a gyroscope at rest (libIRTA)" } else { "no sensors" },
+                 if status == STATUS_OK { "is registered" } else { "was refused" }
+             );
+             flush_stderr();
 diff --git a/runtime/bridges/hw/host_device.rs b/runtime/bridges/hw/host_device.rs
 index d3ef49e9..586aacfe 100644
 --- a/runtime/bridges/hw/host_device.rs
