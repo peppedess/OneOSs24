@@ -46,9 +46,14 @@ if [ -s ikernel-gpuhost ]; then
   echo "ikernel-gpuhost: del fork"
 fi
 
-# 3. gpuaddon
-curl -fsSL -o s24-addon-phone.sh "$RAW/tools/s24-addon-phone.sh" || fail "download s24-addon-phone.sh"
-sh s24-addon-phone.sh "$M" || fail "installazione del gpuaddon $M"
+# 3. gpuaddon: solo per il motore hosted XNU, e solo se chiesto (S24_ADDON=1). Con iKernel non serve, e la Mesa
+# del gpuaddon è fatta per il kernel hosted di 27.2.1: non va toccata un'immagine 27.3.
+if [ "${S24_ADDON:-0}" = 1 ]; then
+  curl -fsSL -o s24-addon-phone.sh "$RAW/tools/s24-addon-phone.sh" || fail "download s24-addon-phone.sh"
+  sh s24-addon-phone.sh "$M" || fail "installazione del gpuaddon $M"
+else
+  echo "gpuaddon: saltato (serve solo a hosted XNU; S24_ADDON=1 per metterlo)"
+fi
 
 # 4. configurazione
 curl -fsSL -o extra.conf "$RAW/s24/xnuhost-extra.conf" || : > extra.conf
