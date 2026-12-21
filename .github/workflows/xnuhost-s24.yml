@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          "$T/aarch64-linux-android30-clang" -O2 -Wall -Wextra -Werror -static -s -o out/s24-bench tools/s24-bench.c
+          "$T/aarch64-linux-android30-clang" -O2 -Wall -Wextra -Werror -static -s -o out/s24-bench fork/tools/s24-bench.c
 
       - name: Strip e verifica
         run: |
