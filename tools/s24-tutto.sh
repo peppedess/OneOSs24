@@ -31,7 +31,9 @@ echo "xnuhost: $X"; echo "mesa:    $M"
 R=https://github.com/$FORK/releases/download/$X
 for f in xnuhost gpuctl SHA256SUMS; do curl -fsSL -o $f "$R/$f" || fail "download $f"; done
 curl -fsSL -o ikernel-gpuhost "$R/ikernel-gpuhost" 2>/dev/null || sed -i '/ikernel-gpuhost/d' SHA256SUMS
-sha256sum -c SHA256SUMS || fail "checksum di $X"
+# Solo i file scaricati qui: la build porta anche s24-bench, che scarica s24-bench.sh.
+grep -E " (xnuhost|gpuctl|ikernel-gpuhost)$" SHA256SUMS > SHA256SUMS.qui
+sha256sum -c SHA256SUMS.qui || fail "checksum di $X"
 su -c "cp $W/xnuhost /data/local/tmp/xnuhost-new && cp $W/gpuctl /data/local/tmp/gpuctl-new && \
 chmod 755 /data/local/tmp/xnuhost-new /data/local/tmp/gpuctl-new && sh /data/local/tmp/oneios-patch.sh" || fail "installazione di xnuhost"
 
