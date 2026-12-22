@@ -250,10 +250,54 @@ index 00000000..f18dcb9a
 +    Duration::from_micros(us as u64)
 +}
 diff --git a/runtime/bridges/camera/backend_hal/ffi.rs b/runtime/bridges/camera/backend_hal/ffi.rs
-index edaf91e6..8b28a919 100644
+index edaf91e6..de8eb827 100644
 --- a/runtime/bridges/camera/backend_hal/ffi.rs
 +++ b/runtime/bridges/camera/backend_hal/ffi.rs
-@@ -1145,11 +1145,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
+@@ -704,6 +704,21 @@ fn with_raw_buffer(
+     }
+ }
+ 
++/// Preview requests beyond the stream's `maxBuffers` that a provider needs in flight before it returns them. The
++/// Galaxy S24 Exynos (SM-S921B) provider took requests 0 to 8 (8 = maxBuffers in flight), returned frame 0 and then
++/// only logged "There's no frame..lastFrameNumber:8 ... frameQueueSize:0" every 33 ms for 5 s while its sensors
++/// streamed (2026-12-22 15:30): its multi-camera pipeline holds frames past maxBuffers.
++const EXTRA_INFLIGHT_MODELS: [(&str, usize); 1] = [("SM-S921B", 3)];
++
++fn extra_inflight() -> usize {
++    let model = property(c"ro.product.model");
++    let extra = EXTRA_INFLIGHT_MODELS.iter().find(|(m, _)| model.starts_with(m)).map_or(0, |&(_, n)| n);
++    if extra > 0 {
++        cam_log!("hal: {model}: {extra} preview requests in flight beyond maxBuffers");
++    }
++    extra
++}
++
+ /// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
+ /// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
+ /// (shutter timestamps, buffer requests) are not blocked during frame conversion.
+@@ -721,6 +736,21 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
+     if r.result && !is_still && st.inflight > 0 {
+         st.inflight -= 1;
+     }
++    if !is_still {
++        // The first preview returns of a session, with how they came back: where a provider stalls shows here.
++        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
++            cam_log!(
++                "hal: preview buffer {} back for frame {} ({}, picture {}, {} in flight)",
++                r.id,
++                r.frame,
++                if r.result { "result" } else { "unused" },
++                r.picture,
++                st.inflight
++            );
++            flush_stderr();
++        }
++    }
+     let still_req = if is_still { st.stills.done(r.frame) } else { None };
+     if is_still && still_req.is_none() {
+         st.buffers[index].state.held = false;
+@@ -1145,11 +1175,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
  /// The framework's sensor service, which Samsung's vendor camera provider (`sec-camera-provider`) blocks waiting
  /// for inside `configureStreams` (PR #291, 2026-12-09 / Boot #20 root cause: `system_server` is stopped in a
  /// takeover session so nothing serves `ISensorManager/default`, hanging `configureStreams` forever).
@@ -267,7 +311,7 @@ index edaf91e6..8b28a919 100644
  static SENSOR_STAND_IN: AtomicUsize = AtomicUsize::new(0);
  static CAMERASERVER_STOPPED: AtomicBool = AtomicBool::new(false);
  
-@@ -1179,26 +1176,297 @@ pub fn restore_cameraserver() {
+@@ -1179,26 +1206,297 @@ pub fn restore_cameraserver() {
      }
  }
  
@@ -578,7 +622,7 @@ index edaf91e6..8b28a919 100644
  /// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
  /// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
  /// `ICameraProvider`) is immediately recognized as dead.
-@@ -1260,6 +1528,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
+@@ -1260,6 +1558,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
      Ok(*BINDER_CLASSES.get_or_init(|| classes))
  }
  
@@ -719,7 +763,7 @@ index edaf91e6..8b28a919 100644
  /// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
  /// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
  /// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
-@@ -1275,7 +1677,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1275,7 +1707,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              unsafe { AIBinder_decStrong(found) };
          }
          if alive {
@@ -733,7 +777,7 @@ index edaf91e6..8b28a919 100644
              super::hidl_sensor::stand_in_if_missing();
              return;
          }
-@@ -1284,31 +1691,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1284,31 +1721,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              flush_stderr();
          }
          stop_cameraserver_for_session();
@@ -773,6 +817,15 @@ index edaf91e6..8b28a919 100644
                  if status == STATUS_OK { "is registered" } else { "was refused" }
              );
              flush_stderr();
+@@ -1969,7 +2390,7 @@ impl HalBackend {
+         };
+         self.streams_configured = true;
+         let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
+-        let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
++        let max_inflight = (hal.max_buffers.max(1) as usize + extra_inflight()).min(MAX_BUFFERS - 1);
+         let count = max_inflight + 1;
+         cam_log!(
+             "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} still={} (v2={}, ds={:#x}, params={}B)",
 diff --git a/runtime/bridges/camera/helper.rs b/runtime/bridges/camera/helper.rs
 index 97d4ce59..3e5be828 100644
 --- a/runtime/bridges/camera/helper.rs
