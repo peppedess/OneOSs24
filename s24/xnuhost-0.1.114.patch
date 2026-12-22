@@ -250,7 +250,7 @@ index 00000000..f18dcb9a
 +    Duration::from_micros(us as u64)
 +}
 diff --git a/runtime/bridges/camera/backend_hal/ffi.rs b/runtime/bridges/camera/backend_hal/ffi.rs
-index edaf91e6..d34f1ff9 100644
+index edaf91e6..9923c2e7 100644
 --- a/runtime/bridges/camera/backend_hal/ffi.rs
 +++ b/runtime/bridges/camera/backend_hal/ffi.rs
 @@ -356,6 +356,9 @@ struct Stream {
@@ -353,7 +353,37 @@ index edaf91e6..d34f1ff9 100644
      let still_req = if is_still { st.stills.done(r.frame) } else { None };
      if is_still && still_req.is_none() {
          st.buffers[index].state.held = false;
-@@ -1011,6 +1077,11 @@ fn submit() {
+@@ -877,7 +943,28 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
+             reply_ok(out);
+         }
+         CALLBACK_RESULT => {
+-            read_results_with_physical(&mut p, true, &mut result_meta, &mut |r| buffer_done(stream(), r));
++            // The first calls of a session, with each buffer as it is read: whether a provider's results reach the
++            // helper, and with which ids (Galaxy S24 Exynos, 2026-12-22: frame 0 given back, nothing seen).
++            static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            let call = CALLS.fetch_add(1, Ordering::Relaxed);
++            let mut returned = 0u32;
++            read_results_with_physical(&mut p, true, &mut result_meta, &mut |r| {
++                returned += 1;
++                if call < 24 {
++                    cam_log!(
++                        "hal: result call {call}: buffer id {} frame {} ({}, picture {})",
++                        r.id,
++                        r.frame,
++                        if r.result { "result" } else { "unused" },
++                        r.picture
++                    );
++                }
++                buffer_done(stream(), r)
++            });
++            if call < 24 {
++                cam_log!("hal: result call {call}: {returned} buffer(s) read");
++                flush_stderr();
++            }
+             reply_ok(out);
+         }
+         CALLBACK_REQUEST_BUFFERS => {
+@@ -1011,6 +1098,11 @@ fn submit() {
                  st.settings = idle_settings;
              }
          }
@@ -365,7 +395,7 @@ index edaf91e6..d34f1ff9 100644
          let handle = buffer.and_then(|b| {
              st.buffers[b].state.held = true;
              (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
-@@ -1066,6 +1137,7 @@ fn submit() {
+@@ -1066,6 +1158,7 @@ fn submit() {
              }
              if let Some(b) = buffer {
                  st.buffers[b].state.held = false;
@@ -373,7 +403,7 @@ index edaf91e6..d34f1ff9 100644
              }
              st.submitting = false;
              stream_error(st, libc::EIO);
-@@ -1145,11 +1217,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
+@@ -1145,11 +1238,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
  /// The framework's sensor service, which Samsung's vendor camera provider (`sec-camera-provider`) blocks waiting
  /// for inside `configureStreams` (PR #291, 2026-12-09 / Boot #20 root cause: `system_server` is stopped in a
  /// takeover session so nothing serves `ISensorManager/default`, hanging `configureStreams` forever).
@@ -387,7 +417,7 @@ index edaf91e6..d34f1ff9 100644
  static SENSOR_STAND_IN: AtomicUsize = AtomicUsize::new(0);
  static CAMERASERVER_STOPPED: AtomicBool = AtomicBool::new(false);
  
-@@ -1179,26 +1248,297 @@ pub fn restore_cameraserver() {
+@@ -1179,26 +1269,297 @@ pub fn restore_cameraserver() {
      }
  }
  
@@ -698,7 +728,7 @@ index edaf91e6..d34f1ff9 100644
  /// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
  /// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
  /// `ICameraProvider`) is immediately recognized as dead.
-@@ -1260,6 +1600,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
+@@ -1260,6 +1621,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
      Ok(*BINDER_CLASSES.get_or_init(|| classes))
  }
  
@@ -839,7 +869,7 @@ index edaf91e6..d34f1ff9 100644
  /// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
  /// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
  /// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
-@@ -1275,7 +1749,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1275,7 +1770,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              unsafe { AIBinder_decStrong(found) };
          }
          if alive {
@@ -853,7 +883,7 @@ index edaf91e6..d34f1ff9 100644
              super::hidl_sensor::stand_in_if_missing();
              return;
          }
-@@ -1284,31 +1763,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1284,31 +1784,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              flush_stderr();
          }
          stop_cameraserver_for_session();
@@ -893,7 +923,7 @@ index edaf91e6..d34f1ff9 100644
                  if status == STATUS_OK { "is registered" } else { "was refused" }
              );
              flush_stderr();
-@@ -1538,6 +2001,7 @@ impl HalBackend {
+@@ -1538,6 +2022,7 @@ impl HalBackend {
              unsafe { AHardwareBuffer_release(b.buffer) };
          }
          st.inflight = 0;
@@ -901,7 +931,7 @@ index edaf91e6..d34f1ff9 100644
          st.still = None;
          st.still_hal_buffers = false;
          st.stills = StillPlan::new();
-@@ -1969,7 +2433,7 @@ impl HalBackend {
+@@ -1969,7 +2454,7 @@ impl HalBackend {
          };
          self.streams_configured = true;
          let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
