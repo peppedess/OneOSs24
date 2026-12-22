@@ -21,6 +21,9 @@ lc() {
 }
 D=/data/local/tmp/oneios/logs
 P='camera|exynoscam|unihal|pablo|irta|imagerta|rtaproc|awb|gyro|sensorndk|sensormanager|asensor|is-sensor|is_sensor|csis|3aa|isp|icpu|oneios-camera'
+# Per il logcat solo i tag del provider e dei sensori: con "isp" e "camera" generici passavano display e
+# CameraService di One UI, e il file arrivava a 8 MB prima che si aprisse la fotocamera (22/12 15:16).
+PL='camera\.provider|CameraDevice|Samsung_Camera|CameraProvider|Unihal|IRTA|WNC|ExynosCamera|libexynoscamera|ImageRta|RtaProc|camera3|SensorManager|sensorndk|ASensor|AsensorManager|libIRTA|pablo|HWLoader|oneios'
 # Il rumore del sensor hub e del sensore di luce (decine di righe al secondo) resta fuori.
 N='\[SHUB\]|ALS_dbg|HicPutBuf|alloc camera heap|internal_subdev_alloc'
 : > $D/s24-camlog.log; : > $D/s24-camdmesg.log; : > $D/s24-camlog-err.log
@@ -31,13 +34,13 @@ while ! pidof xnuhost >/dev/null 2>&1; do
 done
 echo "--- xnuhost partito alle $(date +%T): registro" >> $D/s24-camlog-err.log
 echo "--- logcat da $(date +%T)" >> $D/s24-camlog.log
-lc -b main,system,crash -v threadtime 2>>$D/s24-camlog-err.log | grep --line-buffered -iE "$P" | grep --line-buffered -vE "$N" | head -c 8000000 >> $D/s24-camlog.log &
+lc -b main,system,crash -v threadtime -T 1 2>>$D/s24-camlog-err.log | grep --line-buffered -E "$PL" | grep --line-buffered -vE "$N" | head -c 8000000 >> $D/s24-camlog.log &
 echo "--- dmesg da $(date +%T)" >> $D/s24-camdmesg.log
 /system/bin/dmesg -w 2>>$D/s24-camlog-err.log | grep --line-buffered -iE "$P" | grep --line-buffered -vE "$N" | head -c 8000000 >> $D/s24-camdmesg.log &
 n=0
 while pidof xnuhost >/dev/null 2>&1 && [ $n -lt 1200 ]; do sleep 2; n=$((n + 1)); done
 echo "--- fine alle $(date +%T) (xnuhost $(pidof xnuhost >/dev/null 2>&1 && echo 'ancora attivo: 40 minuti passati' || echo finito))" >> $D/s24-camlog-err.log
-pkill -f "logcat -b main,system,crash -v threadtime"; pkill -f "/system/bin/dmesg -w"
+pkill -f "logcat -b main,system,crash -v threadtime -T 1"; pkill -f "/system/bin/dmesg -w"
 IN
 setsid nohup sh /data/local/tmp/s24-camlog-run.sh s24-camlog-run </dev/null >/dev/null 2>&1 &
 sleep 2; cat $D/s24-camlog-err.log
