@@ -56,8 +56,18 @@ for t in $(ls -t /data/tombstones/tombstone_[0-9]* 2>/dev/null | grep -v "\.pb$"
   grep -m1 -E "^Cmdline:" $t; grep -m1 -E "^pid: " $t; grep -m1 -E "^signal " $t; grep -m1 -E "^Abort message" $t
   sed -n '/^backtrace:/,/^$/p' $t | head -n 30 | cut -c1-220
 done
-echo "== logcat crash"; logcat -b crash -d -t 120 2>/dev/null | cut -c1-260
-echo "== logcat fotocamera (le ultime righe del provider)"; logcat -b main,system -d 2>/dev/null | grep -iE "camera.provider|CamX|ExynosCamera|libexynoscamera|camera3|CameraProvider|SecCamera|IRTA|Gyro|sensorndk|SensorManager" | tail -n 60 | cut -c1-260
+# Il logcat di Android: su questo S24 /system/bin/logcat è coperto da un bind mount di un altro programma (un file
+# di un tool di root su /data, "Usage: logcat <COMMAND>", 22/12; lo stesso caso dell'S24 FE in oneos_switch.sh).
+# Se serve, il vero logcat gira in un mount namespace suo (slave di quello di One UI) con quel mount tolto.
+lc() {
+  if grep -q -F ' /system/bin/logcat ' /proc/self/mountinfo 2>/dev/null; then
+    /system/bin/unshare -m /system/bin/sh -c 'mount -o rslave none / || exit 1; umount -l /system/bin/logcat 2>/dev/null; exec /system/bin/logcat "$@"' logcat "$@"
+  else
+    /system/bin/logcat "$@"
+  fi
+}
+echo "== logcat crash"; lc -b crash -d -t 120 2>/dev/null | cut -c1-260
+echo "== logcat fotocamera (le ultime righe del provider)"; lc -b main,system -d 2>/dev/null | grep -iE "camera.provider|CamX|ExynosCamera|libexynoscamera|camera3|CameraProvider|SecCamera|IRTA|Gyro|sensorndk|SensorManager" | tail -n 60 | cut -c1-260
 echo "== dmesg fotocamera"; dmesg 2>/dev/null | grep -iE "\[@\]|pablo|camera|csis|is_sensor|is-dvfs" | tail -n 60 | cut -c1-220
 echo "== coda xnuhost"; tail -n 80 $L | cut -c1-300
 } > $O 2>&1
