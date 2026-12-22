@@ -250,10 +250,28 @@ index 00000000..f18dcb9a
 +    Duration::from_micros(us as u64)
 +}
 diff --git a/runtime/bridges/camera/backend_hal/ffi.rs b/runtime/bridges/camera/backend_hal/ffi.rs
-index edaf91e6..de8eb827 100644
+index edaf91e6..d34f1ff9 100644
 --- a/runtime/bridges/camera/backend_hal/ffi.rs
 +++ b/runtime/bridges/camera/backend_hal/ffi.rs
-@@ -704,6 +704,21 @@ fn with_raw_buffer(
+@@ -356,6 +356,9 @@ struct Stream {
+     /// negotiated still output stream dimensions (`None` when preview-only)
+     still: Option<(usize, usize)>,
+     max_inflight: usize,
++    /// The preview buffer each request in flight carries (frame, index): a provider that gives a buffer back with
++    /// another id than ours still returns it to its request.
++    frame_slots: Vec<(u32, usize)>,
+     inflight: usize,
+     /// binder callback / still worker threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
+     copying: usize,
+@@ -472,6 +475,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
+     height: 0,
+     still: None,
+     max_inflight: 0,
++    frame_slots: Vec::new(),
+     inflight: 0,
+     copying: 0,
+     lock_err_logged: false,
+@@ -704,11 +708,58 @@ fn with_raw_buffer(
      }
  }
  
@@ -275,7 +293,45 @@ index edaf91e6..de8eb827 100644
  /// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
  /// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
  /// (shutter timestamps, buffer requests) are not blocked during frame conversion.
-@@ -721,6 +736,21 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
+ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
+-    let Some(index) = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1) else {
++    let ours = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1);
++    // A preview buffer with an id that is not ours, or not the one its request carried: the request's own buffer.
++    let by_frame = st.frame_slots.iter().position(|&(f, _)| f == r.frame);
++    let index = match (ours, by_frame) {
++        (Some(i), Some(slot)) if st.frame_slots[slot].1 == i || st.buffers[i].state.stream == STILL_STREAM => Some(i),
++        (_, Some(slot)) if r.result => {
++            let i = st.frame_slots[slot].1;
++            static SAID: AtomicBool = AtomicBool::new(false);
++            if !SAID.swap(true, Ordering::Relaxed) {
++                cam_log!(
++                    "hal: frame {} came back with buffer id {} (ours: {}): taken as its request's buffer {}",
++                    r.frame,
++                    r.id,
++                    i + 1,
++                    i + 1
++                );
++                flush_stderr();
++            }
++            Some(i)
++        }
++        (ours, _) => ours,
++    };
++    if let Some(i) = index {
++        if st.buffers[i].state.stream != STILL_STREAM {
++            st.frame_slots.retain(|&(f, _)| f != r.frame);
++        }
++    }
++    let Some(index) = index else {
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Ordering::Relaxed) {
++            cam_log!("hal: a buffer came back with id {} for frame {} that matches none of ours", r.id, r.frame);
++            flush_stderr();
++        }
+         if r.result && st.inflight > 0 {
+             st.inflight -= 1;
+         }
+@@ -721,6 +772,21 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
      if r.result && !is_still && st.inflight > 0 {
          st.inflight -= 1;
      }
@@ -297,7 +353,27 @@ index edaf91e6..de8eb827 100644
      let still_req = if is_still { st.stills.done(r.frame) } else { None };
      if is_still && still_req.is_none() {
          st.buffers[index].state.held = false;
-@@ -1145,11 +1175,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
+@@ -1011,6 +1077,11 @@ fn submit() {
+                 st.settings = idle_settings;
+             }
+         }
++        if let Some(b) = buffer {
++            // Before the call: its result can come back before processCaptureRequest returns.
++            st.frame_slots.retain(|&(_, i)| i != b);
++            st.frame_slots.push((frame, b));
++        }
+         let handle = buffer.and_then(|b| {
+             st.buffers[b].state.held = true;
+             (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
+@@ -1066,6 +1137,7 @@ fn submit() {
+             }
+             if let Some(b) = buffer {
+                 st.buffers[b].state.held = false;
++                st.frame_slots.retain(|&(_, i)| i != b);
+             }
+             st.submitting = false;
+             stream_error(st, libc::EIO);
+@@ -1145,11 +1217,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
  /// The framework's sensor service, which Samsung's vendor camera provider (`sec-camera-provider`) blocks waiting
  /// for inside `configureStreams` (PR #291, 2026-12-09 / Boot #20 root cause: `system_server` is stopped in a
  /// takeover session so nothing serves `ISensorManager/default`, hanging `configureStreams` forever).
@@ -311,7 +387,7 @@ index edaf91e6..de8eb827 100644
  static SENSOR_STAND_IN: AtomicUsize = AtomicUsize::new(0);
  static CAMERASERVER_STOPPED: AtomicBool = AtomicBool::new(false);
  
-@@ -1179,26 +1206,297 @@ pub fn restore_cameraserver() {
+@@ -1179,26 +1248,297 @@ pub fn restore_cameraserver() {
      }
  }
  
@@ -622,7 +698,7 @@ index edaf91e6..de8eb827 100644
  /// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
  /// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
  /// `ICameraProvider`) is immediately recognized as dead.
-@@ -1260,6 +1558,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
+@@ -1260,6 +1600,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
      Ok(*BINDER_CLASSES.get_or_init(|| classes))
  }
  
@@ -763,7 +839,7 @@ index edaf91e6..de8eb827 100644
  /// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
  /// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
  /// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
-@@ -1275,7 +1707,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1275,7 +1749,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              unsafe { AIBinder_decStrong(found) };
          }
          if alive {
@@ -777,7 +853,7 @@ index edaf91e6..de8eb827 100644
              super::hidl_sensor::stand_in_if_missing();
              return;
          }
-@@ -1284,31 +1721,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1284,31 +1763,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              flush_stderr();
          }
          stop_cameraserver_for_session();
@@ -817,7 +893,15 @@ index edaf91e6..de8eb827 100644
                  if status == STATUS_OK { "is registered" } else { "was refused" }
              );
              flush_stderr();
-@@ -1969,7 +2390,7 @@ impl HalBackend {
+@@ -1538,6 +2001,7 @@ impl HalBackend {
+             unsafe { AHardwareBuffer_release(b.buffer) };
+         }
+         st.inflight = 0;
++        st.frame_slots.clear();
+         st.still = None;
+         st.still_hal_buffers = false;
+         st.stills = StillPlan::new();
+@@ -1969,7 +2433,7 @@ impl HalBackend {
          };
          self.streams_configured = true;
          let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
