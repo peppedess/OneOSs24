@@ -12,7 +12,7 @@ index 1c0993b1..4ac89b1f 100644
  | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
  | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
 diff --git a/runtime/bridges/camera/backend_hal.rs b/runtime/bridges/camera/backend_hal.rs
-index 350ce5fc..ba3469a6 100644
+index 350ce5fc..4eb9dbe2 100644
 --- a/runtime/bridges/camera/backend_hal.rs
 +++ b/runtime/bridges/camera/backend_hal.rs
 @@ -628,6 +628,8 @@ fn wait_fence(p: &mut impl Parcel) {
@@ -69,7 +69,7 @@ index 350ce5fc..ba3469a6 100644
  #[cfg(target_os = "android")]
  mod ffi;
  
-@@ -2282,14 +2293,14 @@ pub(crate) mod tests {
+@@ -2282,14 +2293,41 @@ pub(crate) mod tests {
          }
          let mut got = Vec::new();
          read_results(p.rewind(), &mut |r| got.push(r));
@@ -83,10 +83,37 @@ index 350ce5fc..ba3469a6 100644
          read_returned(p.rewind(), &mut |r| got.push(r));
 -        assert_eq!(got, [Returned { id: 2, frame: 0, picture: false, result: false }]);
 +        assert_eq!(got, [Returned { id: 2, stream: 0, frame: 0, picture: false, result: false }]);
++    }
++
++    #[test]
++    fn a_result_buffer_keeps_its_stream_whatever_its_id() {
++        // The Galaxy S24 Exynos provider gives every buffer back with bufferId 0; its streamId is right, and the
++        // helper finds the request's own buffer by frame and stream.
++        let mut p = Fake::default();
++        p.write_i32(1);
++        let s = put_begin(&mut p);
++        p.write_i32(62);
++        p.write_i64(0);
++        put_metadata(&mut p, &[0; 6]);
++        p.write_i32(2);
++        for stream in [0, STILL_STREAM] {
++            let b = put_begin(&mut p);
++            p.write_i32(stream);
++            p.write_i64(0);
++            put_handle(&mut p, None);
++            p.write_i32(0);
++            put_handle(&mut p, None);
++            put_end(&mut p, b);
++        }
++        put_end(&mut p, s);
++        let mut got = Vec::new();
++        read_results(p.rewind(), &mut |r| got.push(r));
++        let r = |stream| Returned { id: 0, stream, frame: 62, picture: true, result: true };
++        assert_eq!(got, [r(0), r(STILL_STREAM)]);
      }
  
      #[test]
-@@ -3114,7 +3125,7 @@ pub(crate) mod tests {
+@@ -3114,7 +3152,7 @@ pub(crate) mod tests {
          assert_eq!(ae.exposure_ns, 12_500_000);
          assert_eq!(ae.iso, 400);
          assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
@@ -95,7 +122,7 @@ index 350ce5fc..ba3469a6 100644
      }
  
      #[test]
-@@ -3615,4 +3626,73 @@ pub(crate) mod tests {
+@@ -3615,4 +3653,73 @@ pub(crate) mod tests {
          assert_eq!(still_fps_range(&[]), None);
          assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
      }
@@ -306,7 +333,7 @@ index 00000000..f18dcb9a
 +    Duration::from_micros(us as u64)
 +}
 diff --git a/runtime/bridges/camera/backend_hal/ffi.rs b/runtime/bridges/camera/backend_hal/ffi.rs
-index edaf91e6..11e1452f 100644
+index edaf91e6..cea1528b 100644
 --- a/runtime/bridges/camera/backend_hal/ffi.rs
 +++ b/runtime/bridges/camera/backend_hal/ffi.rs
 @@ -356,6 +356,9 @@ struct Stream {
@@ -368,59 +395,7 @@ index edaf91e6..11e1452f 100644
          if r.result && st.inflight > 0 {
              st.inflight -= 1;
          }
-@@ -721,6 +757,21 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
-     if r.result && !is_still && st.inflight > 0 {
-         st.inflight -= 1;
-     }
-+    if !is_still {
-+        // The first preview returns of a session, with how they came back: where a provider stalls shows here.
-+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-+        if SAID.fetch_add(1, Ordering::Relaxed) < 12 {
-+            cam_log!(
-+                "hal: preview buffer {} back for frame {} ({}, picture {}, {} in flight)",
-+                r.id,
-+                r.frame,
-+                if r.result { "result" } else { "unused" },
-+                r.picture,
-+                st.inflight
-+            );
-+            flush_stderr();
-+        }
-+    }
-     let still_req = if is_still { st.stills.done(r.frame) } else { None };
-     if is_still && still_req.is_none() {
-         st.buffers[index].state.held = false;
-@@ -877,7 +928,28 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
-             reply_ok(out);
-         }
-         CALLBACK_RESULT => {
--            read_results_with_physical(&mut p, true, &mut result_meta, &mut |r| buffer_done(stream(), r));
-+            // The first calls of a session, with each buffer as it is read: whether a provider's results reach the
-+            // helper, and with which ids (Galaxy S24 Exynos, 2026-12-22: frame 0 given back, nothing seen).
-+            static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-+            let call = CALLS.fetch_add(1, Ordering::Relaxed);
-+            let mut returned = 0u32;
-+            read_results_with_physical(&mut p, true, &mut result_meta, &mut |r| {
-+                returned += 1;
-+                if call < 24 {
-+                    cam_log!(
-+                        "hal: result call {call}: buffer id {} frame {} ({}, picture {})",
-+                        r.id,
-+                        r.frame,
-+                        if r.result { "result" } else { "unused" },
-+                        r.picture
-+                    );
-+                }
-+                buffer_done(stream(), r)
-+            });
-+            if call < 24 {
-+                cam_log!("hal: result call {call}: {returned} buffer(s) read");
-+                flush_stderr();
-+            }
-             reply_ok(out);
-         }
-         CALLBACK_REQUEST_BUFFERS => {
-@@ -1011,6 +1083,11 @@ fn submit() {
+@@ -1011,6 +1047,11 @@ fn submit() {
                  st.settings = idle_settings;
              }
          }
@@ -432,7 +407,7 @@ index edaf91e6..11e1452f 100644
          let handle = buffer.and_then(|b| {
              st.buffers[b].state.held = true;
              (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
-@@ -1021,6 +1098,8 @@ fn submit() {
+@@ -1021,6 +1062,8 @@ fn submit() {
              }
              let i = st.buffers.iter().position(|b| !b.state.held && b.state.stream == STILL_STREAM)?;
              st.buffers[i].state.held = true;
@@ -441,7 +416,7 @@ index edaf91e6..11e1452f 100644
              Some(i)
          });
          let still_handle =
-@@ -1055,6 +1134,7 @@ fn submit() {
+@@ -1055,6 +1098,7 @@ fn submit() {
              st.buffers[i].state.sent = true;
              if reply.is_none() {
                  st.buffers[i].state.held = false;
@@ -449,7 +424,7 @@ index edaf91e6..11e1452f 100644
              }
          }
          if reply.is_none() {
-@@ -1066,6 +1146,7 @@ fn submit() {
+@@ -1066,6 +1110,7 @@ fn submit() {
              }
              if let Some(b) = buffer {
                  st.buffers[b].state.held = false;
@@ -457,7 +432,7 @@ index edaf91e6..11e1452f 100644
              }
              st.submitting = false;
              stream_error(st, libc::EIO);
-@@ -1145,11 +1226,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
+@@ -1145,11 +1190,8 @@ fn wait_declared(name: &CStr, limit: Duration) -> Option<*mut AIBinder> {
  /// The framework's sensor service, which Samsung's vendor camera provider (`sec-camera-provider`) blocks waiting
  /// for inside `configureStreams` (PR #291, 2026-12-09 / Boot #20 root cause: `system_server` is stopped in a
  /// takeover session so nothing serves `ISensorManager/default`, hanging `configureStreams` forever).
@@ -471,7 +446,7 @@ index edaf91e6..11e1452f 100644
  static SENSOR_STAND_IN: AtomicUsize = AtomicUsize::new(0);
  static CAMERASERVER_STOPPED: AtomicBool = AtomicBool::new(false);
  
-@@ -1179,26 +1257,297 @@ pub fn restore_cameraserver() {
+@@ -1179,26 +1221,297 @@ pub fn restore_cameraserver() {
      }
  }
  
@@ -782,7 +757,7 @@ index edaf91e6..11e1452f 100644
  /// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
  /// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
  /// `ICameraProvider`) is immediately recognized as dead.
-@@ -1260,6 +1609,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
+@@ -1260,6 +1573,140 @@ fn binder_classes() -> Result<BinderClasses, i32> {
      Ok(*BINDER_CLASSES.get_or_init(|| classes))
  }
  
@@ -923,7 +898,7 @@ index edaf91e6..11e1452f 100644
  /// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
  /// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
  /// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
-@@ -1275,7 +1758,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1275,7 +1722,12 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              unsafe { AIBinder_decStrong(found) };
          }
          if alive {
@@ -937,7 +912,7 @@ index edaf91e6..11e1452f 100644
              super::hidl_sensor::stand_in_if_missing();
              return;
          }
-@@ -1284,31 +1772,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+@@ -1284,31 +1736,15 @@ fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
              flush_stderr();
          }
          stop_cameraserver_for_session();
@@ -977,7 +952,7 @@ index edaf91e6..11e1452f 100644
                  if status == STATUS_OK { "is registered" } else { "was refused" }
              );
              flush_stderr();
-@@ -1538,6 +2010,7 @@ impl HalBackend {
+@@ -1538,6 +1974,7 @@ impl HalBackend {
              unsafe { AHardwareBuffer_release(b.buffer) };
          }
          st.inflight = 0;
@@ -2042,95 +2017,6 @@ index 57a12d66..2b6461f1 100644
  pub const AMDGPU_HW_IP_NUM: u32 = 10;
  pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;
  pub const AMDGPU_CHUNK_ID_FENCE: u32 = 0x02;
-diff --git a/runtime/xnuhost/src/ikernel_host/camera_link.rs b/runtime/xnuhost/src/ikernel_host/camera_link.rs
-index 065bc581..587068ef 100644
---- a/runtime/xnuhost/src/ikernel_host/camera_link.rs
-+++ b/runtime/xnuhost/src/ikernel_host/camera_link.rs
-@@ -1422,8 +1422,10 @@ fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
- }
- 
- /// The models whose stills are YUV unless `ONEIOS_CAMERA_RAW` asks for RAW16: the S26 Ultra, and the Z Fold5, whose
--/// HAL does not return from the rear camera's start with a RAW16 stream (#416).
--const YUV_STILL_MODELS: [&str; 2] = ["SM-S948", "SM-F946"];
-+/// HAL does not return from the rear camera's start with a RAW16 stream (#416), and the Galaxy S24 Exynos (SM-S921B),
-+/// whose provider died at the first capture request with RAW16 4080x3060 beside a 1080p preview (2026-12-20 17:27,
-+/// processCaptureRequest: binder status -32).
-+const YUV_STILL_MODELS: [&str; 3] = ["SM-S948", "SM-F946", "SM-S921B"];
- 
- fn yuv_still_model(model: &str) -> bool {
-     YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
-@@ -1481,6 +1483,18 @@ fn camera_preview_fps(is_s26: bool, raw_still: bool, role: u32) -> u32 {
- /// acknowledged mode is used anyway, and no frame at all recycles the helper.
- const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
- 
-+/// The models whose provider takes longer than [`FIRST_FRAME_WAIT`] to its first preview buffer, and how long they
-+/// get before the helper is recycled: the Galaxy S24 Exynos (SM-S921B) loads its AWB/RTA libraries (libIRTA and the
-+/// gyroscope) on the first requests and returned buffer errors for frames 3 to 6 within the 1.5 s (2026-12-21 17:07);
-+/// a recycle there restarts the cold start from nothing.
-+const SLOW_FIRST_FRAME_MODELS: [(&str, Duration); 1] = [("SM-S921B", Duration::from_millis(5000))];
-+
-+fn first_frame_wait(model: Option<&str>) -> Duration {
-+    model
-+        .and_then(|model| SLOW_FIRST_FRAME_MODELS.iter().find(|(m, _)| model.starts_with(m)))
-+        .map_or(FIRST_FRAME_WAIT, |&(_, wait)| wait)
-+}
-+
- /// Whether the first preview frame may define the 16-byte header: an exact match with the
- /// acknowledged mode, or any frame once the wait expired (the HAL may have negotiated a fallback).
- fn header_mode_ready(expected: Option<(u32, u32, u32)>, frame: (u32, u32, u32), waited: Duration) -> bool {
-@@ -1707,6 +1721,7 @@ fn stream_peer(
-     let yuv_default = model.as_deref().is_some_and(yuv_still_model);
-     let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
-     let is_s26 = model.as_deref().is_some_and(|model| model.starts_with("SM-S948"));
-+    let first_wait = first_frame_wait(model.as_deref());
- 
-     let Some(mut session) = camera_session(helper, source) else { return };
-     // Drain any immediately-queued extended control packets (e.g. OP_SELECT_ROLE for Ultrawide/Telephoto or initial
-@@ -1881,7 +1896,7 @@ fn stream_peer(
-                 );
-             } else {
-                 loge!("ikernel: camera: role {} acknowledged the start but sent no usable preview frame in {} ms; recycling helper (helper pid {})",
--                    role, FIRST_FRAME_WAIT.as_millis(), session.camera.pid());
-+                    role, first_wait.as_millis(), session.camera.pid());
-             }
-             let retry = note_raw_hang(started_raw, raw_setting.is_some(), &mut incoming.raw_hung);
-             close_helper(helper, source);
-@@ -2220,7 +2235,10 @@ fn stream_peer(
-         let err = notify.stream_err.load(Ordering::Acquire);
-         if err != 0 {
-             loge!("ikernel: camera: role {} stream error (errno {}, helper pid {})", role, err, session.camera.pid());
--            if err == libc::EPIPE {
-+            // EIO/EBUSY too: on the S24 Exynos the provider died under the stream (DEAD_OBJECT) and the helper kept
-+            // its dead binder, so every later open (front included) came back EBUSY. A new helper finds the provider
-+            // init restarted.
-+            if err == libc::EPIPE || err == libc::EIO || err == libc::EBUSY {
-                 recycle_helper = true;
-             }
-             break;
-@@ -2231,7 +2249,7 @@ fn stream_peer(
-         {
-             stream_started = true;
-             header_wait = Some(Instant::now());
--            header_deadline = Some(Instant::now() + FIRST_FRAME_WAIT);
-+            header_deadline = Some(Instant::now() + first_wait);
-             let (aw, ah, afps) = session.camera.active_mode();
-             if pending_header_mode.is_some() {
-                 pending_header_mode = Some((aw, ah, afps));
-@@ -2561,10 +2579,13 @@ mod tests {
-         assert!(raw_camera_allowed(None, false));
-         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
-         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
--        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
-+        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B") && yuv_still_model("SM-S921B"));
-         assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
-         let mut hung = false;
-         assert!(!yuv_still_model("SM-S911U1"));
-+        assert_eq!(first_frame_wait(Some("SM-S921B")), Duration::from_millis(5000));
-+        assert_eq!(first_frame_wait(Some("SM-S928B")), FIRST_FRAME_WAIT);
-+        assert_eq!(first_frame_wait(None), FIRST_FRAME_WAIT);
-         assert!(!note_raw_hang(true, true, &mut hung), "forced RAW must stay enabled");
-         assert!(!note_raw_hang(false, false, &mut hung));
-         assert!(!hung, "a hang without RAW says nothing about RAW");
 diff --git a/runtime/xnuhost/src/ikernel_host/mod.rs b/runtime/xnuhost/src/ikernel_host/mod.rs
 index e6ef18fd..4e30a428 100644
 --- a/runtime/xnuhost/src/ikernel_host/mod.rs
