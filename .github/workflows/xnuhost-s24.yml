@@ -12,7 +12,7 @@ on:
     inputs:
       oneios_tag:
         description: "Tag di akshaynexus/OneiOS"
-        default: "v0.1.114"
+        default: "v0.1.124"
   push:
     branches: [oneios]
     paths:
@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      TAG: ${{ inputs.oneios_tag || 'v0.1.114' }}
+      TAG: ${{ inputs.oneios_tag || 'v0.1.124' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,12 +115,17 @@ jobs:
           "$S" -o out/oneios-camera oneios/runtime/target/android-dynamic/aarch64-linux-android/release/oneios-camera
           strings out/oneios-camera | grep -q "runs in its own process for the session" || { echo "patch giroscopio assente"; exit 1; }
           strings out/ikernel-gpuhost | grep -q ", asked " || { echo "patch gpuhost assente"; exit 1; }
-          strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
-          strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
-          strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_GFX" || { echo "patch GFX assente"; exit 1; }
           case "$TAG" in v0.1.99|v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "galaxy-s24-exynos" || { echo "riga host S24 Exynos assente"; exit 1; };; esac
-          case "$TAG" in v0.1.9[0-6]) ;; *)  strings out/xnuhost | grep -q "idle polling" || { echo "patch idle-poll assente"; exit 1; };; esac
-          case "$TAG" in v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "One UI's layers gone" && strings out/xnuhost | grep -q ONEIOS_SCANOUT_PITCH && strings out/xnuhost | grep -q "s24 reclaim" || { echo "patch Exynos assente"; exit 1; };; esac
+          # Fino a 0.1.114 le patch del fork portavano anche il GPU hosted e il display Exynos; da 0.1.115 profilo,
+          # display, recupero memoria e fotocamera sono upstream (#437, #519, #521, #590) e la patch ha solo le foto YUV.
+          case "$TAG" in v0.1.9[0-9]|v0.1.10[0-9]|v0.1.11[0-4])
+            strings out/xnuhost | grep -q "one-page host BO" || { echo "patch fence assente"; exit 1; }
+            strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_DRM_MINOR" || { echo "patch DRM assente"; exit 1; }
+            strings out/xnuhost | grep -q "ONEIOS_GPU_AMDGPU_GUEST_GFX" || { echo "patch GFX assente"; exit 1; }
+            case "$TAG" in v0.1.9[0-6]) ;; *) strings out/xnuhost | grep -q "idle polling" || { echo "patch idle-poll assente"; exit 1; };; esac
+            case "$TAG" in v0.1.1[0-9][0-9]) strings out/xnuhost | grep -q "One UI's layers gone" && strings out/xnuhost | grep -q ONEIOS_SCANOUT_PITCH && strings out/xnuhost | grep -q "s24 reclaim" || { echo "patch Exynos assente"; exit 1; };; esac
+            ;;
+          esac
           strings out/xnuhost | grep -q "this build has no drm2kgsl" && { echo "senza drm2kgsl"; exit 1; } || true
           file out/xnuhost out/gpuctl out/ikernel-gpuhost out/oneios-camera out/s24-bench
           (cd out && sha256sum xnuhost gpuctl ikernel-gpuhost oneios-camera s24-bench > SHA256SUMS && cat SHA256SUMS)
@@ -133,4 +138,4 @@ jobs:
           t="xnuhost-s24-${TAG#v}-${{ github.run_number }}"
           gh release create "$t" out/xnuhost out/gpuctl out/ikernel-gpuhost out/oneios-camera out/s24-bench out/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
             --prerelease --target "$GITHUB_SHA" --title "xnuhost S24 per OneiOS $TAG (#${{ github.run_number }})" \
-            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch: DRM 3.49 per il guest (GFX 11.0 solo con ONEIOS_GPU_AMDGPU_GUEST_GFX), user fence in un BO host di una pagina (ram-heap); oneios-camera col giroscopio finto per libIRTA."
+            --notes "xnuhost e gpuctl di OneiOS $TAG con s24/xnuhost-${TAG#v}.patch (da 0.1.115: solo le foto YUV di default sull SM-S921B; il resto per il S24 Exynos è upstream)."
