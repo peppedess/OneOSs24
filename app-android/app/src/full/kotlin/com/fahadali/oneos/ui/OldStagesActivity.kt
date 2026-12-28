@@ -1,5 +1,6 @@
 package com.fahadali.oneos.ui
 
+import android.content.Intent
 import android.widget.LinearLayout
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
@@ -9,6 +10,10 @@ import com.fahadali.oneos.core.model.Level
 import com.fahadali.oneos.core.model.Units
 import com.fahadali.oneos.core.root.OldStage
 import com.fahadali.oneos.session.OldStagesJob
+import com.fahadali.oneos.session.OneiosJob
+import com.fahadali.oneos.session.OneiosStorageJob
+import com.fahadali.oneos.session.OneiosToolJob
+import com.fahadali.oneos.session.SessionPrefs
 import com.fahadali.oneos.session.StageCheck
 import dev.oneuiproject.oneui.R as OuiIcons
 
@@ -25,6 +30,10 @@ import dev.oneuiproject.oneui.R as OuiIcons
 class OldStagesActivity : ToolbarActivity() {
     override val screenTitle: CharSequence get() = getString(R.string.space_title)
 
+    // Android Settings can open this activity directly. Never accept a path or operation from its caller.
+    override fun redirect(): Intent? =
+        if (BeforeYouStart.isAcknowledged(this)) null else Intent(this, MainActivity::class.java)
+
     override fun createFragment(): Fragment = OldStagesFragment()
 }
 
@@ -33,9 +42,14 @@ class OldStagesFragment : CardsFragment() {
 
     override fun onStart() {
         super.onStart()
-        subs += OldStagesJob.observe { redraw() }
-        subs += StageCheck.observe { redraw() }
-        if (!OldStagesJob.state.busy) OldStagesJob.refresh(requireContext())
+        if (SessionPrefs.androidRoms(requireContext())) {
+            subs += OldStagesJob.observe { redraw() }
+            subs += StageCheck.observe { redraw() }
+            if (!OldStagesJob.state.busy) OldStagesJob.refresh(requireContext())
+        }
+        subs += OneiosJob.observe { redraw() }
+        subs += OneiosStorageJob.observe { redraw() }
+        subs += OneiosToolJob.observe { redraw() }
     }
 
     override fun onStop() {
@@ -47,19 +61,32 @@ class OldStagesFragment : CardsFragment() {
     override fun build(column: LinearLayout) {
         val ctx = column.context
         val st = OldStagesJob.state
-        val stages = st.stages
-        val oldBytes = stages?.sumOf { it.kib }?.times(1024)
 
         // Storage: the bar, the system set up now, the old copies.
         val storage = Cards.section(column, getString(R.string.space_card_storage))
         CardRows.storage()?.let { (free, total) ->
-            val used = ((total - free) * 100 / total).toInt()
+            val used = (100.0 * (total - free) / total).toInt().coerceIn(0, 100)
             CardRows.storageBar(
                 storage, used,
                 getString(R.string.space_free_line, Units.bytes(free), Units.bytes(total)),
                 getString(R.string.space_bar_desc, used),
             )
         }
+        val ios = Cards.section(column, getString(R.string.oneios_storage_title), rows = true)
+        CardRows.row(
+            ios, OuiIcons.drawable.ic_oui_manage_storage_outline, getString(R.string.oneios_storage_summary),
+            null, enabled = !st.deleteOrRestore && !OldStagesJob.otherChangesRunning(),
+        ) {
+            if (parentFragmentManager.findFragmentByTag("oneios-usage") == null) {
+                OneiosUsageDialog().show(parentFragmentManager, "oneios-usage")
+            }
+        }
+
+        // Android's Manage space shortcut uses this screen too. Keep iOS cleanup available on its own.
+        if (!SessionPrefs.androidRoms(ctx)) return
+        val stages = st.stages
+        val oldBytes = stages?.sumOf { it.kib }?.times(1024)
+        val mutationBusy = st.busy || OldStagesJob.otherChangesRunning()
         val tiles = mutableListOf<Pair<CharSequence, CharSequence>>()
         val now = StageCheck.state.result?.status?.takeIf { it.ours }
         val nowRaw = now?.rawSize
@@ -85,7 +112,7 @@ class OldStagesFragment : CardsFragment() {
         val batch = st.batch
         if (batch != null) {
             CardRows.tint(Cards.row(list, OuiIcons.drawable.ic_oui_delete_outline, getString(R.string.space_deleting_n, batch.first, batch.second), null), Level.INFO)
-        } else if (deletable.size > 1 && !st.busy) {
+        } else if (deletable.size > 1 && !mutationBusy) {
             Cards.row(
                 list, OuiIcons.drawable.ic_oui_delete_outline, getString(R.string.space_delete_all),
                 getString(R.string.space_delete_all_summary, Units.bytes(deletable.sumOf { it.kib } * 1024)),
@@ -110,8 +137,8 @@ class OldStagesFragment : CardsFragment() {
                         else -> copyTitle(s)
                     },
                     describe(s),
-                    enabled = usable && (!st.busy || deleting || restoring),
-                ) { if (!st.busy && usable) choose(s) }
+                    enabled = usable && (!mutationBusy || deleting || restoring),
+                ) { if (!mutationBusy && usable) choose(s) }
                 if (s.busy) CardRows.tint(row, Level.WARN)
                 if (deleting || restoring) CardRows.tint(row, Level.INFO)
             }

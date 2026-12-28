@@ -135,7 +135,7 @@ class OneiosPlainTest {
 
     @Test
     fun theAppsOwnAndRootsFailures() {
-        assertEquals("This copy of OneOS is damaged", of("the OneiOS root script in the app is not the pinned one").title)
+        assertEquals("This copy of OneiOS is damaged", of("the OneiOS root script in the app is not the pinned one").title)
         assertEquals("Allow root access", of("root did not answer in time").title)
         assertEquals("This step stopped responding", of("the step stopped reporting progress").title)
         assertEquals("Allow root access", of("su could not be started: No such file").title)
@@ -179,7 +179,7 @@ class OneiosPlainTest {
             "not in init's mount namespace (this shell: mnt:[1], init: mnt:[2])", "One UI's surfaceflinger is not running",
             "mounted under a stage (/data/local/tmp/oneios/x ): a session is running or never returned; restart the phone first",
             "os.img: 3 of 9 bytes arrived", "os.img is too large", "3 of 21 files were received", "the runtime has no bin/xnuhost",
-            "bin/xnuhost is not executable (mode 0755 in runtime.json)", "This runtime needs OneOS 0.9 or newer; this is 0.5.14.",
+            "bin/xnuhost is not executable (mode 0755 in runtime.json)", "This runtime needs OneiOS 0.9 or newer", "This runtime needs OneOS 0.9 or newer; this is 0.5.14.",
             "manifest.json is format 2; this version of OneOS reads format 1",
         )
         for (k in listOf(null, OneiosKind.RUNTIME, OneiosKind.IMAGE)) for (p in corpus) {
@@ -290,7 +290,7 @@ class OneiosPlainTest {
         assertTrue(stop.line, "removed" in stop.line)
         assertTrue("interrupted" in k("prelink", OneiosToolFlow.End.LOST, null, "the tool ended").title)
         assertEquals("The new kernel didn't pass its checks", k("prelink", OneiosToolFlow.End.REFUSED, "audit").title)
-        assertEquals("This copy of OneOS is damaged", k("kbinput", OneiosToolFlow.End.REFUSED, "mismatch", "the app's kb/pairs.json is not the pinned one: reinstall OneOS").title)
+        assertEquals("This copy of OneiOS is damaged", k("kbinput", OneiosToolFlow.End.REFUSED, "mismatch", "the app's kb/pairs.json is not the pinned one: reinstall OneOS").title)
         assertEquals("This runtime's tool is too old", k("im4p", OneiosToolFlow.End.REFUSED, "unknown").title)
         assertEquals("An iOS session is still open", k("kbcache", OneiosToolFlow.End.REFUSED, null, "an iOS session is running: return to One UI first").title)
         // Make iOS image's stops: every step, end and code in plain words within the limits, and none sends the user to a PC.
@@ -341,7 +341,7 @@ class OneiosPlainTest {
         assertEquals(OneiosFix.CHECK_AGAIN, silent.fix)
         assertTrue(silent.line, silent.line.startsWith("Open your root manager") && "KernelSU" in silent.line)
         val refused = of("Root was refused. Allow root for OneOS in your root manager (KernelSU, Magisk or APatch), then Check again (exit 1)")
-        assertEquals("Root isn't allowed for OneOS", refused.title)
+        assertEquals("Root isn't allowed for OneiOS", refused.title)
         assertEquals(OneiosPart.PHONE, refused.part)
     }
 

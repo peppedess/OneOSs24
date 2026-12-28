@@ -24,6 +24,10 @@ import com.fahadali.oneos.core.model.OneiosConf
 import com.fahadali.oneos.core.model.OneiosConfLint.Issue
 import com.fahadali.oneos.core.model.OneiosEngine
 import com.fahadali.oneos.core.model.OneiosIkernelFeatures
+import com.fahadali.oneos.core.model.OneiosIkernelGpuEngine
+import com.fahadali.oneos.core.root.OneiosRoot
+import com.fahadali.oneos.core.root.OneiosStatus
+import com.fahadali.oneos.core.root.OneiosSteps
 import com.fahadali.oneos.session.OneiosConfJob
 import com.fahadali.oneos.session.OneiosGunyahPrefs
 import com.fahadali.oneos.session.OneiosJob
@@ -62,8 +66,9 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         // The file may have changed in Edit file or via a new runtime or a PC's stage.
         if (!OneiosConfJob.state.busy) OneiosConfJob.load(this)
         // The list, its values and every answer of root (not the seconds of a write).
-        val a = OneiosConfJob.observeBy({ listOf(it.loading, it.writing, it.loaded, it.catalog, it.noCatalog, it.show, it.problem, it.lastOp) }) { render() }
-        val b = OneiosJob.observeBy({ listOf(it.status?.engine, it.status?.gunyahReady, it.status?.ikernelReady, it.status?.sessionOpen, it.status?.sessionReturning, it.busy) }) { render() }
+        val a = OneiosConfJob.observeBy({ listOf(it.loading, it.writing, it.loaded, it.catalog, it.noCatalog, it.show,
+            it.jailbreak, it.bundledJailbreak, it.problem, it.lastOp) }) { render() }
+        val b = OneiosJob.observeBy({ listOf(it.status?.engine, it.status?.gunyahReady, it.status?.ikernelReady, it.status?.guestOs, it.status?.macosRootReady, it.status?.sessionOpen, it.status?.sessionReturning, it.busy) }) { render() }
         val tool = OneiosToolJob.observeBy({ it.busy }) { render() }
         unsubscribe = { a(); b(); tool() }
     }
@@ -90,9 +95,13 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         val head = PrebootCards.section(column, gap = false)
         when {
             c.loading && !c.loaded -> PrebootCards.row(head, getString(R.string.oneios_switches_loading))
+            c.installing -> OneiosStepRow.addParts(
+                head, OneiosSteps.State.RUNNING, getString(R.string.oneios_jb_installing),
+                progress = OneiosSteps.Progress(null, getString(R.string.oneios_jb_wait), null),
+            )
             c.writing -> PrebootCards.row(head, getString(R.string.oneios_switches_saving))
             failure != null -> {
-                val action = if (c.lastOp == "load") {
+                val action = if (c.lastOp == "load" || c.lastOp == OneiosRoot.INSTALL_JAILBREAK) {
                     OneiosErrors.Action(getString(R.string.oneios_switches_reload)) { OneiosConfJob.load(this) }
                 } else {
                     OneiosErrors.Action(getString(R.string.oneios_switches_edit)) { startActivity(OneiosConfEditActivity.intent(this)) }
@@ -101,6 +110,8 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
             }
             returning -> PrebootCards.row(head, getString(R.string.oneios_page_sub_returning), getString(R.string.oneios_switches_session_returning))
             session -> PrebootCards.row(head, getString(R.string.oneios_page_sub_open), getString(R.string.oneios_switches_session))
+            c.lastOp == OneiosRoot.INSTALL_JAILBREAK && c.lastOk ->
+                PrebootCards.row(head, getString(R.string.oneios_jb_success), getString(R.string.oneios_jb_success_line))
             c.loaded && c.noCatalog && c.tool -> PrebootCards.row(head, getString(R.string.oneios_switches_edit), getString(R.string.oneios_conf_no_rules))
             c.loaded && c.noCatalog -> PrebootCards.row(head, getString(R.string.oneios_switches_old, OneiosConf.FIRST_RUNTIME), getString(R.string.oneios_switches_old_line))
             else -> PrebootCards.row(head, getString(R.string.oneios_switches_next), getString(R.string.oneios_switches_line))
@@ -126,8 +137,10 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
                 ui.warnings(warnings, R.string.oneios_switches_edit) { startActivity(OneiosConfEditActivity.intent(this, it.line)) }
             }
         }
+        val gpuEngineRow = c.catalog?.let { catalog -> show?.let { OneiosConf.ikernelGpuEngineRow(catalog, it) } }
+        var placedGpuEngineTop = false
         if (status?.runtime != null) {
-            val engine = OneiosGunyahPrefs.engine(this, status, show?.let { OneiosConf.engineOf(it) } ?: status.engine)
+            val engine = OneiosGunyahPrefs.engine(this, status, OneiosConf.engineSetIn(show) ?: status.engine)
             val engineCard = PrebootCards.section(column, getString(R.string.oneios_engine_title))
             val engineTitle = when (engine) {
                 OneiosEngine.IKERNEL -> getString(R.string.oneios_engine_ikernel_badge)
@@ -138,20 +151,44 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
                 engineCard,
                 engineTitle,
                 OneiosActions.engineSummary(this, engine, status.ikernelReady),
-                chevron = !OneiosJob.automaticProfile,
-                enabled = canWrite && !OneiosJob.automaticProfile,
+                chevron = !OneiosJob.requiresMetal,
+                enabled = canWrite && !OneiosJob.requiresMetal,
             ) { OneiosActions.askEngine(this, engine) }
+            if (status.ikernelReady && engine == OneiosEngine.IKERNEL) {
+                val guestCard = PrebootCards.section(column, getString(R.string.oneios_guest_os_title))
+                PrebootCards.row(
+                    guestCard,
+                    OneiosActions.guestOsTitle(this, status),
+                    OneiosActions.guestOsSummary(this, status),
+                    chevron = true,
+                    enabled = canWrite,
+                ) { OneiosActions.askGuestOs(this, status) }
+                if (status.guestOs == OneiosStatus.GUEST_OS_IOS && c.loaded && !session && !returning) {
+                    jailbreakCard(column, c, canWrite, ::render)
+                }
+                if (gpuEngineRow != null) {
+                    placedGpuEngineTop = true
+                    val gpuCard = PrebootCards.section(column, getString(R.string.oneios_ikernel_gpu_engine_title))
+                    val gpuTitle = gpuEngineLabel(gpuEngineRow.value)
+                    val gpuSummary = summary(gpuEngineRow)
+                    val gpuRowView = PrebootCards.row(gpuCard, gpuTitle, gpuSummary, chevron = true, enabled = canWrite) {
+                        pickIkernelGpuEngine(gpuEngineRow)
+                    }
+                    if (gpuEngineRow.changed) gpuRowView.setOnLongClickListener { confirmReset(gpuEngineRow); true }
+                }
+            }
         }
         val hardware = c.catalog?.let { catalog -> show?.let { OneiosConf.hardwareSettings(catalog, it) } }.orEmpty()
         if (hardware.isNotEmpty()) {
             val card = PrebootCards.section(column, getString(R.string.oneios_hardware_options))
             for (setting in hardware) hardwareRow(card, setting, canWrite)
         }
-        val hardwareKeys = hardware.mapTo(hashSetOf()) { it.feature.key }
+        val hiddenGroupKeys = hardware.mapTo(hashSetOf()) { it.feature.key }
+        if (placedGpuEngineTop) hiddenGroupKeys += OneiosIkernelGpuEngine.SWITCH_NAME
         val ikernelFallback = c.catalog?.let { catalog -> show?.let { OneiosConf.ikernelFeaturesFallbackRow(catalog, it) } }
         var placedIkernelFallback = false
         for (g in c.groups) {
-            val baseRows = g.rows.filter { it.switch.name !in hardwareKeys }
+            val baseRows = g.rows.filter { it.switch.name !in hiddenGroupKeys }
             val rows = if (!placedIkernelFallback && ikernelFallback != null && g.name.equals(ikernelFallback.switch.group, ignoreCase = true)) {
                 placedIkernelFallback = true
                 baseRows + ikernelFallback
@@ -165,7 +202,7 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
             row(card, ikernelFallback, canWrite)
         }
         invalidateOptionsMenu()
-        scroll.post { scroll.scrollTo(0, if (failure != null) 0 else at) }
+        scroll.post { scroll.scrollTo(0, if (failure != null || c.lastOp == OneiosRoot.INSTALL_JAILBREAK) 0 else at) }
     }
 
     private fun hardwareRow(card: LinearLayout, setting: OneiosConf.HardwareSetting, canWrite: Boolean) {
@@ -212,6 +249,8 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         if (s.name == OneiosIkernelFeatures.SWITCH_NAME) {
             val summaryText = OneiosIkernelFeatures.summary(r.value) ?: getString(R.string.oneios_switches_ikernel_all_on)
             line(summaryText, if (r.changed) R.color.preboot_primary else null)
+        } else if (s.name == OneiosIkernelGpuEngine.SWITCH_NAME) {
+            line(gpuEngineLabel(r.value), if (r.changed) R.color.preboot_primary else null)
         } else if (s.control != OneiosConf.Control.TOGGLE) {
             line(getString(R.string.oneios_switches_value, r.value ?: getString(R.string.oneios_switches_default_none), s.default ?: getString(R.string.oneios_switches_default_none)),
                 if (r.changed) R.color.preboot_primary else null)
@@ -251,6 +290,10 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
             pickIkernelFeatures(r)
             return
         }
+        if (s.name == OneiosIkernelGpuEngine.SWITCH_NAME) {
+            pickIkernelGpuEngine(r)
+            return
+        }
         val d = AlertDialog.Builder(this).setTitle(s.title)
         if (s.control == OneiosConf.Control.CHOICE && !s.values.isNullOrEmpty()) {
             val values = s.values!!
@@ -265,6 +308,42 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         } else {
             pickRawText(r)
         }
+    }
+
+    private fun gpuEngineLabel(value: String?): String = when (OneiosIkernelGpuEngine.parse(value)) {
+        OneiosIkernelGpuEngine.Engine.NATIVEMETAL -> getString(R.string.oneios_ikernel_gpu_engine_nativemetal_value)
+        OneiosIkernelGpuEngine.Engine.REIMS -> getString(R.string.oneios_ikernel_gpu_engine_reims_value)
+    }
+
+    /** Friendly single-choice picker for `ikernel-gpu-engine` (Metal2Vulkan + Reims default vs UniXNU NativeMetal). */
+    private fun pickIkernelGpuEngine(r: OneiosConf.Row) {
+        val engines = listOf(OneiosIkernelGpuEngine.Engine.REIMS, OneiosIkernelGpuEngine.Engine.NATIVEMETAL)
+        val labels = Array<CharSequence>(engines.size) { i ->
+            val (titleRes, summaryRes) = when (engines[i]) {
+                OneiosIkernelGpuEngine.Engine.REIMS ->
+                    R.string.oneios_ikernel_gpu_engine_reims_title to R.string.oneios_ikernel_gpu_engine_reims_summary
+                OneiosIkernelGpuEngine.Engine.NATIVEMETAL ->
+                    R.string.oneios_ikernel_gpu_engine_nativemetal_title to R.string.oneios_ikernel_gpu_engine_nativemetal_summary
+            }
+            SpannableStringBuilder().apply {
+                append(getString(titleRes))
+                setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                val descStart = length
+                append('\n').append(getString(summaryRes))
+                setSpan(ForegroundColorSpan(getColor(R.color.preboot_secondary)), descStart, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RelativeSizeSpan(0.85f), descStart, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        val selected = engines.indexOf(OneiosIkernelGpuEngine.parse(r.value))
+        val d = AlertDialog.Builder(this)
+            .setTitle(getString(R.string.oneios_ikernel_gpu_engine_title))
+            .setSingleChoiceItems(labels, selected) { dialog, i ->
+                OneiosConf.change(r, engines[i].value)?.let { OneiosConfJob.change(this, listOf(it)) }
+                dialog.dismiss()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+        if (r.changed) d.setNeutralButton(R.string.oneios_switches_reset) { _, _ -> OneiosConfJob.change(this, listOf(OneiosConf.reset(r))) }
+        d.show()
     }
 
     /** Multi-choice checklist for the 10 known iDroid features, preserving unknown future tokens, plus raw text editor. */
@@ -385,7 +464,9 @@ class OneiosSwitchesActivity : EdgeToEdgeActivity() {
         val advanced = c.groups.flatMap { it.rows }.filter { it.changed }.map(OneiosConf::reset)
         val fallback = c.catalog?.let { catalog -> c.show?.let { OneiosConf.ikernelFeaturesFallbackRow(catalog, it) } }
             ?.takeIf { it.changed }?.let { listOf(OneiosConf.reset(it)) }.orEmpty()
-        return (defaults + advanced + fallback).distinctBy { it.name }
+        val gpuEngine = c.catalog?.let { catalog -> c.show?.let { OneiosConf.ikernelGpuEngineRow(catalog, it) } }
+            ?.takeIf { it.changed }?.let { listOf(OneiosConf.reset(it)) }.orEmpty()
+        return (defaults + advanced + fallback + gpuEngine).distinctBy { it.name }
     }
 
     companion object {

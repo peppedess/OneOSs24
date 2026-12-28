@@ -29,7 +29,7 @@ import com.fahadali.oneos.session.OneiosToolJob
 internal object OneiosIkernelPromptDialog {
     /** Shows the discovery prompt if eligible, or returns null when skipped/deferred. */
     fun offerIfEligible(a: EdgeToEdgeActivity): AlertDialog? {
-        if (a.isFinishing || a.isDestroyed || OneiosJob.automaticProfile) return null
+        if (a.isFinishing || a.isDestroyed || OneiosJob.requiresMetal || OneiosJob.gpuUnsupported != null) return null
         val job = OneiosJob.state
         val st = job.status
         if (OneiosGunyahPrefs.engine(a, st) == OneiosEngine.GUNYAH) return null
@@ -50,6 +50,7 @@ internal object OneiosIkernelPromptDialog {
                     st?.sessionOpen == true || st?.sessionReturning == true,
                 statusLoaded = st != null,
                 ikernelRecommended = ikernelRecommended,
+                engineExplicit = st?.engineExplicit == true,
             ),
         ) ?: return null
 
@@ -137,9 +138,13 @@ internal object OneiosIkernelPromptDialog {
      * - the user previously queued "Try iKernel" before a compatible runtime was staged.
      */
     fun applyPendingIfReady(a: EdgeToEdgeActivity) {
+        if (OneiosJob.requiresMetal || OneiosJob.gpuUnsupported != null) return
         val st = OneiosJob.state.status ?: return
         val gunyahSelected = OneiosGunyahPrefs.choice(a) == true
-        if (gunyahSelected) return
+        if (gunyahSelected || st.checking) return
+        if (OneiosIkernelPrefs.pendingIkernel(a) && (st.engineExplicit || st.engine == OneiosEngine.IKERNEL)) {
+            OneiosIkernelPrefs.clearPending(a)
+        }
         val ikernelRecommended = OneiosSystem.ikernelRecommendedOn(
             OneiosJob.resolvedProfile(),
             st.image?.build,
@@ -157,6 +162,7 @@ internal object OneiosIkernelPromptDialog {
             ikernelRecommended = ikernelRecommended,
             savedChoice = OneiosIkernelPrefs.savedChoice(a),
             gunyahSelected = gunyahSelected,
+            engineExplicit = st.engineExplicit,
             currentEngine = st.engine,
             hasStagedRuntime = st.runtime != null,
             ikernelAvailable = st.ikernelReady,

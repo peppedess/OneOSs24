@@ -30,8 +30,14 @@ object OneiosGunyahPrefs {
 
     /** The engine a switch on this phone uses, given the `xnuhost.conf` engine [confEngine]. */
     fun engine(ctx: Context, status: OneiosStatus?, confEngine: OneiosEngine? = status?.engine): OneiosEngine =
-        if (OneiosJob.automaticProfile) OneiosEngine.IKERNEL
+        if (OneiosJob.requiresMetal) OneiosEngine.IKERNEL
         else OneiosSystem.engineFor(Build.MODEL, confEngine ?: OneiosEngine.XNU, choice(ctx), status?.gunyahReady == true)
+
+    /** Root reports xnuhost.conf. Use the same app override as Switch for every update decision. */
+    fun forUpdates(ctx: Context, status: OneiosStatus): OneiosStatus {
+        val selected = engine(ctx, status)
+        return if (selected == status.engine) status else status.copy(engine = selected)
+    }
 
     /** The one-time alpha disclaimer is still to be accepted: Gunyah is not tested on this phone. */
     fun needsDisclaimer(ctx: Context): Boolean =

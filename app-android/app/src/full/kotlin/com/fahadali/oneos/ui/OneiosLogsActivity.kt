@@ -84,7 +84,7 @@ class OneiosLogsActivity : EdgeToEdgeActivity() {
             PrebootCards.row(quick, getString(R.string.oneios_logs_stop_share)) { OneiosLogsJob.stopShare() }
         } else {
             PrebootCards.row(
-                quick, getString(R.string.oneios_reporting_title), getString(R.string.oneios_reporting_summary),
+                quick, getString(R.string.oneios_reporting_title), OneiosReporting.summary(this),
                 chevron = true, enabled = idle,
             ) { startActivity(OneiosReportsActivity.intent(this)) }
         }
@@ -162,7 +162,7 @@ class OneiosLogsActivity : EdgeToEdgeActivity() {
         fun time(epochSeconds: Long): String = TIME.format(Instant.ofEpochSecond(epochSeconds).atZone(ZoneId.systemDefault()))
 
         fun header(ctx: Context): List<String> = listOf(
-            "OneOS ${BuildConfig.VERSION_NAME}, iOS 27 (OneiOS) session logs",
+            "OneiOS ${BuildConfig.VERSION_NAME}, iOS 27 (OneiOS) session logs",
             "${Build.MODEL} (${Build.DEVICE}), Android ${Build.VERSION.RELEASE}, ${Build.DISPLAY}",
             TIME.format(java.time.ZonedDateTime.now()),
         )

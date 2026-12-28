@@ -53,6 +53,7 @@ import com.fahadali.oneos.session.AppUpdater
 import com.fahadali.oneos.session.LaunchJob
 import com.fahadali.oneos.session.LogJob
 import com.fahadali.oneos.session.OldStagesJob
+import com.fahadali.oneos.session.OneosMigration
 import com.fahadali.oneos.session.PrepareJob
 import com.fahadali.oneos.session.QuickSwitch
 import com.fahadali.oneos.session.Readiness
@@ -74,6 +75,7 @@ internal object EditionHome {
     fun onboarding(a: MainActivity) = android.content.Intent(a, OnboardingActivity::class.java)
 
     fun redirect(a: MainActivity): android.content.Intent? {
+        if (!SessionPrefs.androidRoms(a)) return Intent(a, LauncherActivity::class.java)
         if (a.intent.getBooleanExtra("system_detail", false)) return null
         // The app opens on the system carousel (pull request #3's redesign). Only One UI's settings to
         // restore open the status Home, whose hero has the Restore button. 0.4.43 also opened it after a
@@ -94,6 +96,7 @@ internal object EditionHome {
      * the system on Home's last check and the last launch's.
      */
     fun started(a: MainActivity) {
+        if (OneosMigration.deferUsage(a)) return
         UsageCheckIn.maybeSend(
             a,
             profile = { Profiles.resolve(Build.MODEL, Build.DEVICE, Build.SOC_MODEL).profile?.id },
@@ -273,6 +276,10 @@ class StatusHomeFragment : Fragment(R.layout.home_content) {
 
     override fun onResume() {
         super.onResume()
+        if (!SessionPrefs.androidRoms(requireContext())) {
+            requireActivity().finish()
+            return
+        }
         // Interface style changed in Settings: Home is made again in the chosen style.
         if (view != null && SessionPrefs.newLook(requireContext()) != newLook) { requireActivity().recreate(); return }
         // Back from Settings (screen lock removed?), from the root app, or a new open: read again.

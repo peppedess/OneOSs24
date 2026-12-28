@@ -181,6 +181,12 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
     fun run(ctx: Context, flow: Flow, build: String? = null) {
         if (!canStart()) return
         val app = ctx.applicationContext
+        // OneiOS #549: on a GPU iOS cannot run on (Mali without what hardware Metal needs) a work flow (Make iOS
+        // image, the kernel) makes and stages nothing; the read flows (logs, sums, CPU) still run.
+        if (flow.mode == "work") OneiosGpu.unsupported(app)?.let { u ->
+            update(State(last = flow, problem = u.message))
+            return
+        }
         stop = false
         requestId = null
         val pick = if (flow == Flow.MAKE_IMAGE) build ?: interruptedBuild(app) else null
@@ -223,6 +229,8 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
             statusProblem?.let { return problem(it) }
             // Update the kernel: what it needs before the tool starts (an image set of the pinned build, a runtime with a kernel).
             val status = OneiosStatus.parse(statusLines)
+            OneiosGpu.checked(status)
+            if (flow.mode == "work") OneiosGpu.unsupported(app)?.let { return problem(it.message) }
             upgrade?.installed(status)
             if (flow == Flow.KERNEL) update(state.copy(stepDetail = "Checking kernel pairing files…"))
             val kernel = if (flow == Flow.KERNEL) kernelUpdate(app, status) ?: return else null
@@ -360,7 +368,10 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
      * the runtime's `kernels[]` 24B156 path and the 27.2.1 profile's kernelcache, into the stage's `kb-24B156/`.
      */
     private fun kernelUpdate(app: Context, st: OneiosStatus): OneiosKernelUpdate? {
-        val build = OneiosImageChoice.kernelBuildOf(st.image?.build ?: OneiosImageChoice.IOS_27.build)
+        val build = OneiosJob.hostedKernelBuild(app, st) ?: run {
+            problem("Select Hosted XNU with an iOS image before updating its kernel.")
+            return null
+        }
         val kb = try {
             OneiosJob.kbInputs(st, build)
         } catch (e: Exception) {
@@ -370,7 +381,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
         val kernel = OneiosJob.stagedKernel(app, st, build)
         OneiosManifests.updateProblem(st.image?.build, kb, kernel != null)?.let { problem(it); return null }
         val profile = OneiosImageChoice.ipswProfileOf(build) ?: run {
-            problem("this OneOS knows no IPSW profile for $build, whose kernelcache the update fetches: update OneOS")
+            problem("OneiOS knows no IPSW profile for $build, whose kernelcache the update fetches: update OneiOS")
             return null
         }
         return OneiosKernelUpdate(S, kb, kernel!!.path, OneiosImageChoice.kbDirOf(build), profile)
@@ -435,14 +446,13 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
     /**
      * Make iOS image ([OneiosMakeImage] decides the order): root's steps on their own `su`, the latest runtime by
      * [OneiosJob.stageLatestForMakeImage] (no tool session is open then), each tool request shown as any flow's.
-     * [first] is the status [work] read (it installed this build's root script); [build] the user's pick
-     * ([OneiosImageChoice.of] the phone's profile and it: iOS 27.2.1 when none). Returns false when the tool went
+     * [first] is the status [work] read (it installed this build's root script); [build] is the user's pick
+     * or null for the recommended build. Returns false when the tool went
      * away in a request (the flow stays remembered; its next run goes on from the fetched parts).
      */
     private fun runMake(app: Context, first: OneiosStatus, build: String?): Boolean {
-        // The image this phone makes: the user's pick of the phone's choices (iOS 27.0.1 or 27.2.1; iOS 16.5 on the
-        // Galaxy A56, untested there).
-        val image = OneiosImageChoice.of(OneiosJob.phoneProfile(app), build)
+        val image = OneiosJob.phoneSelection(app).imageFor(build)
+            ?: error("This image is unavailable on this phone. Check the phone again and select a supported iOS build.")
         var cached: OneiosStatus? = first
         var watch: (() -> Unit)? = null
         var n = 0
@@ -525,7 +535,7 @@ object OneiosToolJob : BackgroundJob<OneiosToolJob.State>(State(), "oneos-oneios
                     // The iOS screens: the new image set, and what is next (the switch).
                     val status = io.status()
                     OneiosJob.statusRead(app, status)
-                    status.getOrNull()?.takeUnless { stop }?.let { installed ->
+                    status.getOrNull()?.takeUnless { stop || OneiosGpu.unsupportedCached() != null }?.let { installed ->
                         runCatching {
                             OneiosNativeKit.ensure(installed) { verb, args ->
                                 if (stop) throw java.io.IOException("stopped")

@@ -10,12 +10,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.content.res.AppCompatResources
 import androidx.appcompat.widget.SeslProgressBar
+import com.fahadali.oneos.BuildConfig
 import com.fahadali.oneos.R
 import com.fahadali.oneos.core.model.OneiosPlain
 import com.fahadali.oneos.core.model.OneiosTool
 import com.fahadali.oneos.core.root.OneiosSteps
+import com.fahadali.oneos.session.OneiosGunyahPrefs
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosToolJob
+import com.fahadali.oneos.session.UpdateCheck
 
 /**
  * The iOS screens' shared pieces of the redesign (docs/oneios.md, "UI (2026-11-25)"): one checklist row
@@ -64,6 +67,9 @@ internal object OneiosStepRow {
 
         val running = v.findViewById<View>(R.id.oneios_step_running)
         running.visibility = if (step.state == OneiosSteps.State.RUNNING && p != null) View.VISIBLE else View.GONE
+        val progressText = p?.let {
+            listOfNotNull(it.percent?.let { n -> "$n%" }?.takeIf { p.amount?.contains("%") != true }, it.amount).joinToString(" · ")
+        }
         if (p != null) {
             v.findViewById<TextView>(R.id.oneios_step_phase).text = p.phase
             v.findViewById<SeslProgressBar>(R.id.oneios_step_bar).apply {
@@ -72,7 +78,7 @@ internal object OneiosStepRow {
                 if (f != null) progress = (f * 1000).toInt().coerceIn(0, 1000)
             }
             val amount = v.findViewById<TextView>(R.id.oneios_step_amount)
-            amount.text = listOfNotNull(p.percent?.let { "$it%" }?.takeIf { p.amount?.contains("%") != true }, p.amount).joinToString(" · ")
+            amount.text = progressText
             amount.visibility = if (amount.text.isNullOrEmpty()) View.GONE else View.VISIBLE
         }
         v.findViewById<Button>(R.id.oneios_step_cancel).apply {
@@ -111,7 +117,10 @@ internal object OneiosStepRow {
             chevron.visibility = View.GONE
         }
         v.contentDescription = listOfNotNull(
-            title, ctx.getString(stateWord(step.state)), step.line, p?.takeIf { step.state == OneiosSteps.State.RUNNING }?.let { listOfNotNull(it.phase, it.amount).joinToString(", ") }, step.reason,
+            title, ctx.getString(stateWord(step.state)), step.line,
+            p?.takeIf { step.state == OneiosSteps.State.RUNNING }?.let {
+                listOfNotNull(it.phase, progressText?.takeIf(String::isNotBlank)).joinToString(", ")
+            }, step.reason,
         ).joinToString(", ")
     }
 
@@ -151,9 +160,18 @@ internal object OneiosStepRow {
         card.addView(d, lp)
     }
 
-    /** The checklist's input, from what the app's jobs hold now. */
-    fun input(ctx: Context): OneiosSteps.Input {
+    fun updates(ctx: Context, steps: OneiosSteps.View = OneiosSteps.of(input(ctx))) =
+        steps.updates(UpdateCheck.latestRuntime(ctx), BuildConfig.VERSION_CODE, UpdateCheck.app, OneiosJob.gpuUnsupported == null)
+
+    /** Resolve the engine once for the page, its checklist and its primary action. */
+    fun state(ctx: Context): OneiosJob.State {
         val j = OneiosJob.state
+        val st = j.status?.let { OneiosGunyahPrefs.forUpdates(ctx, it) }
+        return if (st === j.status) j else j.copy(status = st)
+    }
+
+    /** The checklist's input, from what the app's jobs hold now. */
+    fun input(ctx: Context, j: OneiosJob.State = state(ctx)): OneiosSteps.Input {
         val t = OneiosToolJob.state
         fun kind(f: OneiosToolJob.Flow?) = when (f) {
             null -> null
@@ -198,9 +216,8 @@ internal object OneiosStepRow {
             failure = j.failure,
         )
         val st = j.status
-        val expected = st?.let { s ->
-            val build = s.image?.build?.let { com.fahadali.oneos.core.model.OneiosImageChoice.kernelBuildOf(it) } ?: com.fahadali.oneos.core.model.OneiosImageChoice.IOS_27.build
-            OneiosJob.stagedKernel(ctx, s, build)?.buildId
+        val expected = st?.let { current ->
+            OneiosJob.hostedKernelBuild(ctx, current)?.let { build -> OneiosJob.stagedKernel(ctx, current, build)?.buildId }
         }
         return OneiosSteps.Input(j.flow, st, job, tool, expected)
     }

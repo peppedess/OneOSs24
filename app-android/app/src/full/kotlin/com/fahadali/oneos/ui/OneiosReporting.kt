@@ -1,5 +1,6 @@
 package com.fahadali.oneos.ui
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ import com.fahadali.oneos.R
 import com.fahadali.oneos.core.model.OneiosBugReport
 import com.fahadali.oneos.core.model.OneiosCrashDetect
 import com.fahadali.oneos.core.model.OneiosFailure
+import com.fahadali.oneos.core.model.OneiosGpuSupport
 import com.fahadali.oneos.core.model.OneiosIssueThread
 import com.fahadali.oneos.core.model.OneiosLogs
 import com.fahadali.oneos.core.model.OneiosReportDraft
@@ -39,6 +41,7 @@ import com.fahadali.oneos.core.model.OneiosReportDraft.GpuResult
 import com.fahadali.oneos.core.model.OneiosTool.LogSelection
 import com.fahadali.oneos.core.model.OneiosTrackerReport
 import com.fahadali.oneos.session.OneiosConfJob
+import com.fahadali.oneos.session.OneiosGpu
 import com.fahadali.oneos.session.OneiosJob
 import com.fahadali.oneos.session.OneiosLogsJob
 import java.io.File
@@ -192,6 +195,7 @@ object OneiosReporting {
 
     /** A one-time choice for automatic failure reporting, never inferred from session telemetry. */
     fun startNativeUpgrade(a: EdgeToEdgeActivity) {
+        if (refuseForGpu(a)) return
         if (!trackerAvailable || !OneiosUpgradeReports.undecided(a)) return OneiosJob.updateIkernel(a)
         fun start(share: Boolean) {
             OneiosUpgradeReports.setEnabled(a, share)
@@ -205,6 +209,51 @@ object OneiosReporting {
             .setNeutralButton(android.R.string.cancel, null)
             .show()
     }
+
+    /**
+     * OneiOS #549: on a GPU iOS cannot run on (Mali without what hardware Metal needs; [OneiosGpu]) no report, device
+     * test, crash report or profile request is sent for it. Shows why instead, with the logs and the tracking issue,
+     * and answers true; false (nothing shown) on every other phone.
+     */
+    internal fun refuseForGpu(a: Activity, refusal: OneiosGpuSupport.Result.Unsupported? = null): Boolean {
+        val u = OneiosGpu.unsupported(a) ?: refusal ?: return false
+        if (a.isFinishing || a.isDestroyed) return true
+        AlertDialog.Builder(a)
+            .setTitle(R.string.oneios_gpu_unsupported_title)
+            .setMessage(OneiosGpu.message(a, u))
+            .setPositiveButton(R.string.oneios_gpu_view_logs) { _, _ -> a.startActivity(OneiosLogsActivity.intent(a)) }
+            .setNeutralButton(a.getString(R.string.oneios_gpu_open_issue, u.trackingIssue)) { _, _ ->
+                openUrl(a, "https://github.com/${OneiosIssueThread.REPO}/issues/${u.trackingIssue}")
+            }
+            .setNegativeButton(R.string.setup_close, null)
+            .show()
+        return true
+    }
+
+    /**
+     * Error dialog for iKernel / OneMacOS when this phone's GPU is not supported by iKernel yet
+     * (Galaxy A55 Xclipse 530, unsupported Mali GPUs, Vulkan < 1.3, or a confirmed hardware Metal refusal).
+     */
+    internal fun refuseForIkernelGpu(a: Activity, refusal: OneiosGpuSupport.Result.Unsupported? = null): Boolean {
+        val u = OneiosGpu.ikernelUnsupported(a) ?: refusal ?: return false
+        if (a.isFinishing || a.isDestroyed) return true
+        AlertDialog.Builder(a)
+            .setTitle(R.string.oneios_gpu_unsupported_title)
+            .setMessage(OneiosGpu.ikernelMessage(a, u))
+            .setPositiveButton(R.string.oneios_gpu_view_logs) { _, _ -> a.startActivity(OneiosLogsActivity.intent(a)) }
+            .setNeutralButton(a.getString(R.string.oneios_gpu_open_issue, u.trackingIssue)) { _, _ ->
+                openUrl(a, "https://github.com/${OneiosIssueThread.REPO}/issues/${u.trackingIssue}")
+            }
+            .setNegativeButton(R.string.setup_close, null)
+            .show()
+        return true
+    }
+
+    private fun OneiosReportDraft.Prefill.gpuRefusal() = OneiosGpuSupport.metalRefusal(broken, works, changed)
+
+    internal fun summary(ctx: Context): String = OneiosGpu.unsupportedCached()?.let {
+        ctx.getString(R.string.oneios_gpu_no_report, it.trackingIssue)
+    } ?: ctx.getString(R.string.oneios_reporting_summary)
 
     /** Opens the dedicated One UI Reports and issue progress screen. */
     fun menu(a: EdgeToEdgeActivity) {
@@ -221,7 +270,7 @@ object OneiosReporting {
                 OneiosErrors.copyContent(a, label, text, R.string.oneios_switch_error_copied)
             }
             .setNegativeButton(R.string.setup_close, null)
-        if (trackerAvailable) {
+        if (trackerAvailable && OneiosGpu.unsupported(a) == null && OneiosGpuSupport.metalRefusal(text) == null) {
             builder.setNeutralButton(R.string.oneios_reporting_report_error) { _, _ ->
                 edit(a, OneiosReportDraft.Prefill(broken = OneiosTrackerReport.clip(text, OneiosTrackerReport.MAX_TEXT)))
             }
@@ -239,6 +288,7 @@ object OneiosReporting {
 
     internal fun openSendPrivateProfile(a: EdgeToEdgeActivity) {
         if (!trackerAvailable) return
+        if (refuseForGpu(a)) return
         val status = OneiosJob.state.status
         if (status?.staged != true) {
             Toast.makeText(a, R.string.oneios_private_profile_not_staged, Toast.LENGTH_LONG).show()
@@ -404,6 +454,7 @@ object OneiosReporting {
         a: EdgeToEdgeActivity,
         onSubmitted: ((OneiosTrackerReport.Submitted) -> Unit)? = null,
     ) {
+        if (refuseForGpu(a)) return
         val status = OneiosJob.state.status
         if (status?.canSubmitDeviceTest != true) {
             if (status == null) OneiosJob.refreshIfStale(a)
@@ -432,7 +483,8 @@ object OneiosReporting {
                 content.addView(this)
             }
         }
-        content.addView(TextView(a).apply { setText(R.string.oneios_device_test_gpu) })
+        val graphics = TextView(a).apply { setText(R.string.oneios_device_test_gpu) }
+        content.addView(graphics)
         val group = RadioGroup(a)
         val options = GpuResult.entries.associateWith { result ->
             RadioButton(a).apply {
@@ -466,6 +518,9 @@ object OneiosReporting {
             .setNegativeButton(android.R.string.cancel, null)
             .show()
         val next = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        OneiosLogsJob.checkLatestVulkanFrame {
+            if (dialog.isShowing) graphics.setText(R.string.oneios_device_test_vulkan_frame)
+        }
         val accelRadio = options.getValue(GpuResult.ACCELERATED)
         val unknownRadio = options.getValue(GpuResult.UNKNOWN)
         fun updateChecks() {
@@ -486,6 +541,7 @@ object OneiosReporting {
         selection: LogSelection? = null,
         onSubmitted: ((OneiosTrackerReport.Submitted) -> Unit)? = null,
     ) {
+        if (refuseForGpu(a, prefill.gpuRefusal())) return
         if (OneiosJob.state.status == null) OneiosJob.refreshIfStale(a)
         if (OneiosJob.state.status?.staged == true) OneiosConfJob.load(a)
         val content = LinearLayout(a).apply {
@@ -537,10 +593,12 @@ object OneiosReporting {
                 }
                 OneiosReportDraft.ProblemStatus.READY -> Unit
             }
+            val notes = prefill.copy(broken = problem, works = works.text.toString(), changed = changed.text.toString())
+            if (refuseForGpu(a, notes.gpuRefusal())) return@setOnClickListener
             dialog.dismiss()
             preview(
                 a = a,
-                notes = prefill.copy(broken = problem, works = works.text.toString(), changed = changed.text.toString()),
+                notes = notes,
                 selection = selection,
                 onSubmitted = onSubmitted,
             )
@@ -549,6 +607,7 @@ object OneiosReporting {
 
     /** One-tap crash submission from the Android return crash banner/prompt. */
     internal fun sendCrashReport(a: EdgeToEdgeActivity, crash: OneiosCrashDetect.DetectedCrash) {
+        if (refuseForGpu(a, crash.gpuRefusal())) return
         val versions = OneiosLogsActivity.versions(a)
         val notes = OneiosReportDraft.Prefill(broken = crash.reportBrokenText())
         val conf = OneiosConfJob.state.takeUnless { it.loading || it.problem != null }?.show
@@ -572,6 +631,7 @@ object OneiosReporting {
         selection: LogSelection? = null,
         onSubmitted: ((OneiosTrackerReport.Submitted) -> Unit)? = null,
     ) {
+        if (refuseForGpu(a, notes.gpuRefusal())) return
         val current = OneiosLogsActivity.versions(a)
         val versions = if (notes.deviceTest) OneiosReportDraft.deviceTestVersions(current) else current
         val conf = OneiosConfJob.state.takeUnless { it.loading || it.problem != null }?.show
@@ -609,6 +669,7 @@ object OneiosReporting {
     }
 
     private fun copyAndOpenGithub(a: EdgeToEdgeActivity, text: String, deviceTest: Boolean) {
+        if (refuseForGpu(a, OneiosGpuSupport.metalRefusal(text))) return
         if (OneiosErrors.copyContent(a, "OneiOS issue draft", text, R.string.oneios_reporting_copied)) {
             // Keep all device details and editable text off the URL, including in browser history.
             val title = if (deviceTest) "?title=" + Uri.encode(OneiosReportDraft.DEVICE_REQUEST) else ""
@@ -668,7 +729,7 @@ object OneiosReporting {
             .setMessage(R.string.oneios_reporting_session_share_explain)
             .setPositiveButton(R.string.oneios_reporting_session_share_zip) { _, _ -> shareRedactedSession(a, selection) }
             .setNegativeButton(android.R.string.cancel, null)
-        if (trackerAvailable) {
+        if (trackerAvailable && OneiosGpu.unsupported(a) == null) {
             actions.setNeutralButton(R.string.oneios_reporting_send_tracker) { _, _ -> edit(a, selection = selection) }
         }
         actions.show()
@@ -868,6 +929,7 @@ object OneiosReporting {
         selection: LogSelection?,
         onSubmitted: ((OneiosTrackerReport.Submitted) -> Unit)?,
     ) {
+        if (refuseForGpu(a, notes.gpuRefusal())) return
         val progress = ProgressUi(a, hasLogs = selection != null)
         val app = a.applicationContext
         val historical = selection?.hasArchived == true
@@ -960,7 +1022,7 @@ object OneiosReporting {
                         progress.setStep(3, a.getString(R.string.oneios_reporting_upload_sending_text), indeterminate = true)
                     }
                 }
-                postTrackerReport(payload, zipFile) { sentBytes, totalBytes ->
+                postTrackerReport(app, payload, zipFile) { sentBytes, totalBytes ->
                     a.runOnUiThread { progress.setUploadBytes(sentBytes, totalBytes) }
                 }
             } catch (t: Throwable) {
@@ -976,6 +1038,10 @@ object OneiosReporting {
                     onSubmitted?.invoke(sent)
                     showSubmitted(a, sent)
                 }.onFailure { err ->
+                    if (err is OneiosTrackerReport.UnsupportedGpu) {
+                        refuseForGpu(a, OneiosGpuSupport.METAL_UNSUPPORTED)
+                        return@onFailure
+                    }
                     val msg = OneiosFailure.cause(err)
                     // An older runtime refuses the logs it cannot redact as text; its raw message left no way forward.
                     val oldRuntime = step == R.string.oneios_error_export && OneiosTrackerReport.logsNeedRuntimeUpdate(msg)
@@ -1007,6 +1073,7 @@ object OneiosReporting {
     }
 
     private fun sendPrivateProfile(a: EdgeToEdgeActivity) {
+        if (refuseForGpu(a)) return
         val progress = ProgressUi(a, hasLogs = true)
         val app = a.applicationContext
         val versions = OneiosLogsActivity.versions(a)
@@ -1061,7 +1128,7 @@ object OneiosReporting {
                         indeterminate = false,
                     )
                 }
-                postPrivateProfile(payload, zipFile) { sentBytes, totalBytes ->
+                postPrivateProfile(app, payload, zipFile) { sentBytes, totalBytes ->
                     a.runOnUiThread { progress.setUploadBytes(sentBytes, totalBytes) }
                 }
             } catch (t: Throwable) {
@@ -1075,6 +1142,10 @@ object OneiosReporting {
                 outcome.onSuccess { sent ->
                     showPrivateProfileSent(a, sent)
                 }.onFailure { err ->
+                    if (err is OneiosTrackerReport.UnsupportedGpu) {
+                        refuseForGpu(a, OneiosGpuSupport.METAL_UNSUPPORTED)
+                        return@onFailure
+                    }
                     val msg = OneiosFailure.cause(err)
                     val advice = when (step) {
                         R.string.oneios_error_export -> R.string.oneios_error_export_hint
@@ -1092,10 +1163,12 @@ object OneiosReporting {
     }
 
     private fun postPrivateProfile(
+        app: Context,
         payload: OneiosTrackerReport.DeviceProfilePayload,
         bundleFile: File,
         onProgress: ((sent: Long, total: Long) -> Unit)? = null,
     ): Result<OneiosTrackerReport.DeviceProfileSent> {
+        if (OneiosGpu.unsupported(app) != null) return Result.failure(OneiosTrackerReport.UnsupportedGpu())
         val total = bundleFile.length()
         require(total in 1..OneiosTrackerReport.MAX_BUNDLE_BYTES) { "The compressed log ZIP must be at most 100 MB." }
         val metadata = OneiosTrackerReport.rawProfileHeader(payload)
@@ -1135,8 +1208,7 @@ object OneiosReporting {
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { readCapped(it) }.orEmpty()
-            if (code != 200 && code != 201) error(trackerError(code, text))
-            OneiosTrackerReport.parseDeviceProfileResponse(code, text)
+            OneiosTrackerReport.parseDeviceProfileResponse(code, text).withHttpStatus(code)
         } finally {
             connection.disconnect()
         }
@@ -1182,13 +1254,14 @@ object OneiosReporting {
     }
 
     private fun postTrackerReport(
+        app: Context,
         payload: OneiosTrackerReport.Payload,
         bundleFile: File?,
         onProgress: ((sent: Long, total: Long) -> Unit)? = null,
     ): Result<OneiosTrackerReport.Submitted> {
         if (bundleFile != null) {
             val total = bundleFile.length()
-            return upload(total, OneiosTrackerReport.rawMetadataHeader(payload)) { stream ->
+            return upload(app, total, OneiosTrackerReport.rawMetadataHeader(payload)) { stream ->
                 val buf = ByteArray(64 * 1024)
                 var sent = 0L
                 var lastReportAt = 0L
@@ -1210,14 +1283,17 @@ object OneiosReporting {
             }
         }
         val body = OneiosTrackerReport.jsonBody(payload)
-        return upload(body.size.toLong(), null) { it.write(body) }
+        return upload(app, body.size.toLong(), null) { it.write(body) }
     }
 
     internal fun upload(
+        app: Context,
         bytes: Long,
         metadata: String?,
         write: (java.io.OutputStream) -> Unit,
     ): Result<OneiosTrackerReport.Submitted> {
+        // A check may have completed while a dialog was open, a ZIP was built or an old retry was due.
+        if (OneiosGpu.unsupported(app) != null) return Result.failure(OneiosTrackerReport.UnsupportedGpu())
         require(bytes in 1..OneiosTrackerReport.MAX_BUNDLE_BYTES) { "The compressed log ZIP must be at most 100 MB." }
         val connection = URL("$trackerUrl/api/reports").openConnection() as HttpURLConnection
         return try {
@@ -1243,17 +1319,23 @@ object OneiosReporting {
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { readCapped(it) }.orEmpty()
-            if (code != 201 && code != 202) error(trackerError(code, text))
-            OneiosTrackerReport.parseSubmitResponse(trackerUrl, code, text)
+            OneiosTrackerReport.parseSubmitResponse(trackerUrl, code, text).withHttpStatus(code)
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun trackerError(code: Int, text: String?): String {
-        val message = OneiosTrackerReport.httpError(code, text)
-        return if ("HTTP $code" in message) message else "HTTP $code: $message"
+    /** Retain the HTTP status for diagnostics and the typed permanent refusal for retry decisions. */
+    private fun <T> Result<T>.withHttpStatus(code: Int): Result<T> {
+        val error = exceptionOrNull() ?: return this
+        if (code in 200..299 || error is OneiosTrackerReport.UnsupportedGpu) return this
+        return Result.failure(IllegalStateException(withHttpStatus(code, error.message.orEmpty())))
     }
+
+    private fun withHttpStatus(code: Int, message: String): String =
+        if ("HTTP $code" in message) message else "HTTP $code: $message"
+
+    private fun trackerError(code: Int, text: String?): String = withHttpStatus(code, OneiosTrackerReport.httpError(code, text))
 
     private fun readCapped(reader: java.io.Reader, max: Int = 256 * 1024): String {
         val out = StringBuilder()
@@ -1395,7 +1477,7 @@ object OneiosReporting {
         }
     }
 
-    internal fun openUrl(a: EdgeToEdgeActivity, url: String) {
+    internal fun openUrl(a: Activity, url: String) {
         try {
             a.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (e: RuntimeException) {

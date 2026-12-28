@@ -55,7 +55,7 @@ object OneiosFlow {
 
     /** What the app runs for the iOS system (one at a time). */
     enum class Job(val kind: OneiosKind? = null) {
-        CHECK, REPAIR_IKERNEL, UPDATE_IKERNEL, REMOVE_OLD_IOS, GUNYAH_PREPARE, GUNYAH_RESET, CLEAN_STORAGE, DOWNLOAD_RUNTIME(OneiosKind.RUNTIME), IMPORT_RUNTIME(OneiosKind.RUNTIME), IMPORT_IMAGE(OneiosKind.IMAGE), SWITCH, RETURN, REMOVE,
+        CHECK, REPAIR_IKERNEL, UPDATE_IKERNEL, REMOVE_OLD_IOS, PREPARE_MACOS, GUNYAH_PREPARE, GUNYAH_RESET, CLEAN_STORAGE, DOWNLOAD_RUNTIME(OneiosKind.RUNTIME), IMPORT_RUNTIME(OneiosKind.RUNTIME), IMPORT_IMAGE(OneiosKind.IMAGE), SWITCH, RETURN, REMOVE,
 
         /** The prelink inputs into the stage: the app's kb/ assets and the Apple kernelcache the user hands over. */
         STAGE_KB,
@@ -140,16 +140,29 @@ object OneiosFlow {
 
     fun of(i: Input): View {
         val st = i.status
-        val failure = i.failure?.takeIf { it.isNotBlank() }?.let { OneiosPlain.refused(it, i.last?.kind) }
+        fun preflight(raw: String): OneiosMessage {
+            val message = OneiosPlain.refused(raw)
+            // Legacy switch scripts insist on an image even after the tool has verified a native installation.
+            if (st?.nativeRootActive == true && st.image == null && message.fix == OneiosFix.IMPORT_IMAGE) {
+                return OneiosMessage("Update the runtime", "Get the latest runtime to switch to iKernel without a Hosted XNU image.",
+                    OneiosFix.GET_RUNTIME, OneiosPart.RUNTIME, detail = raw)
+            }
+            return message
+        }
+        val failure = i.failure?.takeIf { it.isNotBlank() }?.let {
+            if (i.last == Job.SWITCH) preflight(it) else OneiosPlain.refused(it, i.last?.kind)
+        }
         // No stage at all: the launcher answers `stage none` and no `ready` line; that is the first step, not a fault.
         val refusal = when {
             // Root has said what is staged; its preflight still runs (OneiosStatus.partial): no answer yet.
             st == null || st.ready || st.checking -> null
             st?.staged == false -> OneiosPlain.refused("OneiOS is not set up on this phone yet")
-            else -> OneiosPlain.refused(st?.notReady.orEmpty())
+            else -> preflight(st.notReady.orEmpty())
         }
         val runtimeCheck = check(st, st?.runtime != null, refusal, OneiosPart.RUNTIME)
-        val imageCheck = check(st, st?.image != null, refusal, OneiosPart.IMAGE)
+        // A successful native preflight says nothing about the inactive Hosted XNU files.
+        val imageCheck = if (st?.needsImage == false && st.image != null) Check.NOT_CHECKED
+            else check(st, st?.image != null, refusal, OneiosPart.IMAGE)
         val runtimeRecord = i.runtimeRecord?.takeIf { r -> st?.runtime?.let { r.kind == OneiosKind.RUNTIME && r.matches(it.version) } == true }
         val imageRecord = i.imageRecord?.takeIf { r -> st?.image?.let { r.kind == OneiosKind.IMAGE && r.matches(it.version, it.build) } == true }
         fun failedBy(vararg jobs: Job) = failure?.takeIf { i.last in jobs }
@@ -175,21 +188,28 @@ object OneiosFlow {
             else -> Row(step, Mark.PENDING, null)
         }
         val runtimeLine = st?.runtime?.let { runtimeLine(it, runtimeCheck, runtimeRecord) }
-        val imageLine = st?.image?.let { imageLine(it, imageCheck, imageRecord) }
+        val imageLine = st?.image?.let { imageLine(it, imageCheck.takeIf { st.needsImage }, imageRecord) }
         val runtime = packageRow(Step.RUNTIME, st?.runtime != null, runtimeCheck, arrayOf(Job.DOWNLOAD_RUNTIME, Job.IMPORT_RUNTIME), runtimeLine, true)
-        val image = packageRow(
-            Step.IMAGE, st?.image != null, imageCheck, arrayOf(Job.IMPORT_IMAGE), imageLine,
-            runtime.mark == Mark.DONE,
-        )
+        val image = if (st?.needsImage == false && i.running != Job.IMPORT_IMAGE && failedBy(Job.IMPORT_IMAGE) == null) {
+            val guest = if (st.macosGuestActive) "macOS (experimental · iKernel) · root ready"
+                else "iOS ${st.nativeVersion} (${st.nativeBuild}) · iKernel"
+            Row(Step.IMAGE, Mark.DONE, guest)
+        } else {
+            packageRow(
+                Step.IMAGE, st?.image != null, imageCheck, arrayOf(Job.IMPORT_IMAGE), imageLine,
+                runtime.mark == Mark.DONE,
+            )
+        }
         val filesDone = runtime.mark == Mark.DONE && image.mark == Mark.DONE
         val dataLine = st?.let { dataLine(it) }
         val data = Row(Step.DATA, if (filesDone) Mark.DONE else Mark.PENDING, if (filesDone) dataLine else null)
         val lastCheck = when {
             i.running == Job.REPAIR_IKERNEL -> Row(Step.READY, Mark.RUNNING, "Repairing iKernel…")
             i.running == Job.UPDATE_IKERNEL -> Row(Step.READY, Mark.RUNNING, "Updating to iOS 27.3…")
+            i.running == Job.PREPARE_MACOS -> Row(Step.READY, Mark.RUNNING, "Preparing macOS root…")
             i.running == Job.SWITCH -> Row(Step.READY, Mark.RUNNING, "Checking every file and the phone once more…")
             i.running == Job.CHECK && filesDone -> Row(Step.READY, Mark.RUNNING, "Root checks the staged files and the phone…")
-            failedBy(Job.SWITCH, Job.REPAIR_IKERNEL, Job.UPDATE_IKERNEL) != null && filesDone -> Row(Step.READY, Mark.FAILED, failure!!.line)
+            failedBy(Job.SWITCH, Job.REPAIR_IKERNEL, Job.UPDATE_IKERNEL, Job.PREPARE_MACOS) != null && filesDone -> Row(Step.READY, Mark.FAILED, failure!!.line)
             !filesDone -> Row(Step.READY, Mark.PENDING, null)
             st?.ready == true -> Row(Step.READY, Mark.DONE, "Ready to switch")
             refusal != null && refusal.part != OneiosPart.PHONE -> Row(Step.READY, Mark.FAILED, refusal.line)
@@ -261,10 +281,10 @@ object OneiosFlow {
     ).joinToString(" · ")
 
     /** "iOS 27.0.1 (24A446) · 17.9 GB · every file as staged". */
-    fun imageLine(m: OneiosStatus.Image, check: Check, record: OneiosStaged?): String = listOfNotNull(
+    fun imageLine(m: OneiosStatus.Image, check: Check?, record: OneiosStaged?): String = listOfNotNull(
         "iOS ${m.version}" + m.build.takeIf { it.isNotBlank() && it != "unknown" }?.let { " ($it)" }.orEmpty(),
         (m.bytes ?: record?.bytes)?.let(Units::bytes),
-        checkWords(check, OneiosKind.IMAGE),
+        check?.let { checkWords(it, OneiosKind.IMAGE) },
     ).joinToString(" · ")
 
     /**

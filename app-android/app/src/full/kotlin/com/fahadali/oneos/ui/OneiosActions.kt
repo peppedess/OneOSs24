@@ -19,8 +19,11 @@ import com.fahadali.oneos.core.model.OneiosSystem
 import com.fahadali.oneos.core.model.Units
 import com.fahadali.oneos.core.root.OneiosCorefp
 import com.fahadali.oneos.core.root.OneiosFlow
+import com.fahadali.oneos.core.root.OneiosRoot
 import com.fahadali.oneos.core.root.OneiosStatus
+import com.fahadali.oneos.session.OnemacosPrefs
 import com.fahadali.oneos.session.OneiosConfJob
+import com.fahadali.oneos.session.OneiosGpu
 import com.fahadali.oneos.session.OneiosGunyahPrefs
 import com.fahadali.oneos.session.OneiosIkernelPrefs
 import com.fahadali.oneos.session.OneiosJob
@@ -195,7 +198,7 @@ internal object OneiosActions {
             .setTitle(R.string.oneios_repair_ikernel_title)
             .setMessage(a.getString(R.string.oneios_repair_ikernel_about) + "\n\n" + detail)
             .setNegativeButton(android.R.string.cancel, null)
-            .setNeutralButton(R.string.oneios_engine_title) { _, _ -> askEngine(a) }
+            .apply { if (!OneiosJob.requiresMetal) setNeutralButton(R.string.oneios_engine_title) { _, _ -> askEngine(a) } }
             .setPositiveButton(OneiosPlain.label(OneiosFix.REPAIR_IKERNEL)) { _, _ -> startRepairIkernel(a) }
             .show()
     }
@@ -232,9 +235,27 @@ internal object OneiosActions {
             .show()
     }
 
+    /**
+     * Runs [go] once the user accepts the one-time OneMacOS disclaimer on phones other than the Galaxy S24 Ultra.
+     * Refuses with the GPU-not-supported dialog first if this phone's GPU is not supported by iKernel yet.
+     */
+    fun withOnemacosDisclaimer(a: AppCompatActivity, go: () -> Unit) {
+        if (OneiosReporting.refuseForIkernelGpu(a)) return
+        if (!OnemacosPrefs.needsDisclaimer(a)) return go()
+        AlertDialog.Builder(a)
+            .setTitle(R.string.onemacos_untested_title)
+            .setMessage(R.string.onemacos_untested_message)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.onemacos_untested_accept) { _, _ ->
+                OnemacosPrefs.acceptDisclaimer(a)
+                go()
+            }
+            .show()
+    }
+
     fun askPrepareGunyah(a: AppCompatActivity, st: OneiosStatus?) {
         val no = gunyahBlock(st) ?: return withGunyahDisclaimer(a) { confirmPrepareGunyah(a) }
-        OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(no), R.string.oneios_engine_unavailable_toast)
+        OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(no), R.string.oneios_engine_unavailable_toast, allowReport = false)
     }
 
     private fun confirmPrepareGunyah(a: AppCompatActivity) {
@@ -260,12 +281,17 @@ internal object OneiosActions {
      * Gunyah (alpha, on every phone with /dev/gunyah), which the app keeps itself ([OneiosGunyahPrefs]).
      */
     fun askEngine(a: AppCompatActivity, current: OneiosEngine? = null) {
-        val st = OneiosJob.state.status
-        if (st?.sessionOpen == true || st?.sessionReturning == true || !OneiosConfJob.canWrite()) {
-            OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_error_busy), R.string.oneios_error_engine_hint)
+        if (OneiosJob.requiresMetal) {
+            AlertDialog.Builder(a).setTitle(R.string.oneios_engine_title).setMessage(R.string.oneios_metal_required)
+                .setPositiveButton(android.R.string.ok, null).show()
             return
         }
-        val confEngine = OneiosConfJob.state.show?.let { OneiosConf.engineOf(it) } ?: st?.engine ?: OneiosEngine.XNU
+        val st = OneiosJob.state.status
+        if (st?.sessionOpen == true || st?.sessionReturning == true || !OneiosConfJob.canWrite()) {
+            OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_error_busy), R.string.oneios_error_engine_hint, allowReport = false)
+            return
+        }
+        val confEngine = st?.engine ?: OneiosConf.engineSetIn(OneiosConfJob.state.show) ?: OneiosEngine.XNU
         val active = current ?: OneiosGunyahPrefs.engine(a, st, confEngine)
         val available = st?.ikernelReady == true
         val xnuTitle = a.getString(R.string.oneios_engine_xnu).let {
@@ -297,8 +323,10 @@ internal object OneiosActions {
             OneiosConfJob.setEngine(a, OneiosEngine.XNU)
         }
         val ikernelOption = pair(a, ikernelTitle, ikernelLine) to {
-            if (!available) {
-                OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_engine_ikernel_missing), R.string.oneios_engine_unavailable_toast)
+            if (OneiosReporting.refuseForIkernelGpu(a)) {
+                Unit
+            } else if (!available) {
+                OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(R.string.oneios_engine_ikernel_missing), R.string.oneios_engine_unavailable_toast, allowReport = false)
             } else {
                 OneiosGunyahPrefs.pickConfEngine(a)
                 OneiosConfJob.setEngine(a, OneiosEngine.IKERNEL)
@@ -306,7 +334,7 @@ internal object OneiosActions {
         }
         val gunyahOption = pair(a, gunyahTitle, gunyahLine) to {
             if (gunyahNo != null) {
-                OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(gunyahNo), R.string.oneios_engine_unavailable_toast)
+                OneiosErrors.show(a, R.string.oneios_error_engine, a.getString(gunyahNo), R.string.oneios_engine_unavailable_toast, allowReport = false)
             } else {
                 withGunyahDisclaimer(a) {
                     OneiosGunyahPrefs.pickGunyah(a)
@@ -321,6 +349,89 @@ internal object OneiosActions {
             listOf(xnuOption, ikernelOption, gunyahOption)
         }
         choose(a, R.string.oneios_engine_title, ordered)
+    }
+
+    /** Active Guest OS label for [OneiosSwitchesActivity]. */
+    fun guestOsTitle(a: android.content.Context, st: OneiosStatus): String = a.getString(
+        if (st.guestOs == OneiosStatus.GUEST_OS_MACOS) R.string.oneios_guest_os_macos_label else R.string.oneios_guest_os_ios_label,
+    )
+
+    /** Active Guest OS + macOS root readiness summary for [OneiosActivity] and [OneiosSwitchesActivity]. */
+    fun guestOsSummary(a: android.content.Context, st: OneiosStatus): String {
+        val os = guestOsTitle(a, st)
+        val rootState = a.getString(if (st.macosRootReady) R.string.oneios_guest_os_macos_ready else R.string.oneios_guest_os_macos_missing)
+        return a.getString(R.string.oneios_guest_os_summary, os, rootState)
+    }
+
+    /**
+     * Picker for switching between iOS (default) and macOS (experimental, iKernel) in `config/xnuhost.conf`.
+     * Never auto-enables macOS; if the macOS root is not prepared yet, offers preparing it on-device or via PC CLI.
+     */
+    fun askGuestOs(a: AppCompatActivity, st: OneiosStatus) {
+        if (st.sessionOpen || st.sessionReturning || !OneiosConfJob.canWrite()) {
+            OneiosErrors.show(a, R.string.oneios_guest_os_title, a.getString(R.string.oneios_error_busy), R.string.oneios_error_check)
+            return
+        }
+        val isMacos = st.guestOs == OneiosStatus.GUEST_OS_MACOS
+        val iosTitle = a.getString(R.string.oneios_guest_os_ios_label).let {
+            if (!isMacos) a.getString(R.string.oneios_engine_selected, it) else it
+        }
+        val macosTitle = a.getString(R.string.oneios_guest_os_macos_choice).let {
+            if (isMacos) a.getString(R.string.oneios_engine_selected, it) else it
+        }
+        val macosLine = a.getString(if (st.macosRootReady) R.string.oneios_guest_os_macos_choice_ready else R.string.oneios_guest_os_macos_choice_missing)
+        val items = listOf(
+            pair(a, iosTitle, a.getString(R.string.oneios_guest_os_ios_line)) to {
+                OneiosConfJob.setGuestOs(a, macos = false)
+            },
+            pair(a, macosTitle, macosLine) to {
+                withOnemacosDisclaimer(a) {
+                    if (st.macosRootReady) {
+                        OneiosConfJob.setGuestOs(a, macos = true)
+                    } else {
+                        confirmPrepareMacos(a)
+                    }
+                }
+            },
+        )
+        choose(a, R.string.oneios_guest_os_title, items)
+    }
+
+    /** Asks before preparing `$STAGE/ikernel-macos-root` via `OneiosRoot.Verb.PREPARE_MACOS`. */
+    fun confirmPrepareMacos(a: AppCompatActivity) {
+        if (OneiosReporting.refuseForIkernelGpu(a)) return
+        if (!OneiosJob.canStart() || OneiosToolJob.state.busy) return OneiosErrors.busy(a, R.string.oneios_macos_prepare)
+        val input = EditText(a).apply {
+            hint = a.getString(R.string.oneios_macos_prepare_ipsw_hint)
+            isSingleLine = true
+        }
+        val frame = FrameLayout(a).apply {
+            val d = a.resources.displayMetrics.density
+            setPadding((24 * d).toInt(), (8 * d).toInt(), (24 * d).toInt(), 0)
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(a)
+            .setTitle(R.string.oneios_macos_prepare)
+            .setMessage(R.string.oneios_macos_prepare_confirm)
+            .setView(frame)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.oneios_macos_prepare_start, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val raw = input.text?.toString().orEmpty().trim()
+                val args = if (raw.isEmpty()) emptyList() else listOf(raw)
+                val problems = OneiosRoot.problems(OneiosRoot.Verb.PREPARE_MACOS, args)
+                if (problems.isNotEmpty()) {
+                    input.error = problems.first()
+                } else {
+                    dialog.dismiss()
+                    OneiosJob.prepareMacos(a, raw.ifEmpty { null })
+                    if (a !is OneiosActivity && a !is OnemacosActivity) a.startActivity(OnemacosActivity.intent(a))
+                }
+            }
+        }
+        dialog.show()
     }
 
     /** The runtime's other ways (an older release, a file), for the runtime section of iOS 27's page. */
@@ -368,6 +479,11 @@ internal object OneiosActions {
             return
         }
         val choices = OneiosJob.imageChoices()
+        if (choices.isEmpty()) {
+            AlertDialog.Builder(a).setTitle(R.string.oneios_make_image_pick_title).setMessage(R.string.oneios_no_image_choices)
+                .setPositiveButton(android.R.string.ok, null).show()
+            return
+        }
         if (choices.size == 1) return confirmMakeImage(a, choices.first())
         val items = choices.map { c ->
             val line = a.getString(R.string.oneios_make_image_pick_line, Units.bytes(c.downloadBytes), Units.bytes(c.roomBytes))
@@ -506,6 +622,7 @@ internal object OneiosActions {
             OneiosFlow.Job.REPAIR_IKERNEL -> R.string.oneios_running_repair_ikernel
             OneiosFlow.Job.UPDATE_IKERNEL -> R.string.oneios_running_update_ikernel
             OneiosFlow.Job.REMOVE_OLD_IOS -> R.string.oneios_running_old_ios
+            OneiosFlow.Job.PREPARE_MACOS -> R.string.oneios_macos_prepare_running
             OneiosFlow.Job.GUNYAH_PREPARE -> R.string.oneios_gunyah_prepare_running
             OneiosFlow.Job.GUNYAH_RESET -> R.string.oneios_gunyah_reset_running
             OneiosFlow.Job.CLEAN_STORAGE -> R.string.oneios_usage_running

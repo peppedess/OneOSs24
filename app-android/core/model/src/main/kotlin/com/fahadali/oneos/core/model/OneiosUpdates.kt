@@ -1,8 +1,8 @@
 package com.fahadali.oneos.core.model
 
 /**
- * The OneOS APK of a OneiOS release (OneiOS `oneos/interface.md` section 1, `docs/releases.md`): the asset
- * `OneOS-oneios-<versionName>-debug.apk` with `<that name>.sha256` beside it, signed with the OneiOS debug key, and the
+ * The OneiOS manager APK (OneiOS `oneos/interface.md` section 1, `docs/releases.md`): the asset
+ * `OneiOS-<versionName>-debug.apk` with `<that name>.sha256` beside it, signed with the OneiOS debug key, and the
  * release notes naming its versionName and versionCode (`versionName **0.5.120**, versionCode **249**`). The app's own
  * update comes from here (2026-11-28): upstream's update.json names APKs signed with another key, which never install
  * over a fork build ([AppUpdate]'s certificate check refuses them).
@@ -39,7 +39,7 @@ data class OneiosAppRelease(
 object OneiosAppReleases {
     private const val DOWNLOAD_PREFIX = "https://github.com/${OneiosReleases.REPO}/releases/download/"
     private const val TAG_URL_PREFIX = "https://github.com/${OneiosReleases.REPO}/releases/tag/"
-    val ASSET = Regex("^OneOS(?:-(?:oneios|full))?-([0-9]{1,3}(?:\\.[0-9]{1,4}){1,3})(?:-(?:debug|release))?\\.apk$")
+    val ASSET = Regex("^(?:OneiOS|OneOS(?:-(?:oneios|full))?)-([0-9]{1,3}(?:\\.[0-9]{1,4}){1,3})(?:-(?:debug|release))?\\.apk$")
     private val CODE = Regex("""versionCode\s*[:=]?\s*(?:\*\*|`)?([0-9]{1,9})(?:\*\*|`)?""", RegexOption.IGNORE_CASE)
     private val SEMVER = Regex("^v?([0-9]+(?:\\.[0-9]+)*)(?:-([0-9A-Za-z.-]+))?(?:\\+.*)?$")
 
@@ -81,7 +81,7 @@ object OneiosAppReleases {
     }
 
     /**
-     * The OneOS APK in GitHub's release JSON [text], or null when the release has none (a runtime-only release), or
+     * The manager APK in GitHub's release JSON [text], or null when the release has none (a runtime-only release), or
      * its notes name no versionCode (then nothing is offered: the code is what says newer). Only assets of OneiOS's
      * own releases are taken.
      */
@@ -104,9 +104,13 @@ object OneiosAppReleases {
             return (a["browser_download_url"] as? String)?.takeIf { it == expected }
         }
         val apks = assets.filter { a -> (a["name"] as? String)?.let(ASSET::matches) == true }
-        val a = apks.singleOrNull()
-            ?: apks.filter { (it["name"] as String).contains("-oneios-") }.singleOrNull()
-            ?: return null
+        // A transition release can also list the old package. Never fall back from ambiguous new assets.
+        val current = apks.filter { (it["name"] as String).startsWith("OneiOS-") }
+        val a = when {
+            current.isNotEmpty() -> current.singleOrNull()
+            apks.size == 1 -> apks.single()
+            else -> apks.filter { (it["name"] as String).contains("-oneios-") }.singleOrNull()
+        } ?: return null
         val name = a["name"] as String
         val bytes = (a["size"] as? Long)?.takeIf { it in 1..AppUpdate.MAX_BYTES } ?: return null
         val assetUrl = url(a) ?: return null
@@ -239,12 +243,23 @@ object OneiosUpdates {
      * kernel.kc is not it (null: current, or not known); [appCode]: this OneOS's versionCode; [app]: the newest
      * release's OneOS APK.
      */
-    fun of(stagedRuntime: String?, latestRuntime: String?, kernelDue: String?, appCode: Int, app: AppUpdate?): Available {
+    fun of(
+        stagedRuntime: String?,
+        latestRuntime: String?,
+        kernelDue: String?,
+        appCode: Int,
+        app: AppUpdate?,
+        hostedKernelActive: Boolean,
+    ): Available {
         val runtime = latestRuntime?.takeIf {
             stagedRuntime != null && it != stagedRuntime && OneiosManifests.versionAtLeast(it, stagedRuntime)
         }
-        // A newer runtime may bring another kernel: Update the kernel runs after it when its kernel.kc differs.
-        val kernel = if (runtime != null) KERNEL_NEXT else kernelDue
+        // A new runtime can require a kernel rebuild only for the selected Hosted XNU image.
+        val kernel = when {
+            !hostedKernelActive -> null
+            runtime != null -> KERNEL_NEXT
+            else -> kernelDue
+        }
         return Available(runtime, kernel, app?.takeIf { it.versionCode > appCode }?.versionName)
     }
 

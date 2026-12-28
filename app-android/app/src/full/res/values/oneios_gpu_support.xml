@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OneiOS issue #549: GPUs iOS cannot run on (OneiosGpuSupport, OneiosGpu). -->
+<resources>
+    <string name="oneios_gpu_unsupported_title">GPU not supported</string>
+    <string name="oneios_gpu_runtime_message">This GPU is not supported yet by iKernel / hardware Metal (OneiOS #%1$d). Please port it yourself with OpenCode, Claude, or Codex if you want. No new report is needed.</string>
+    <string name="oneios_gpu_unsupported_message">This device (%1$s) is not supported yet because %2$s (OneiOS #%3$d). Please port it yourself with OpenCode, Claude, or Codex if you want. No new report is needed.</string>
+    <string name="oneios_gpu_ikernel_runtime_message">This GPU is not supported yet by iKernel or OneMacOS (OneiOS #%1$d). Please port it yourself with OpenCode, Claude, or Codex if you want.</string>
+    <string name="oneios_gpu_ikernel_unsupported_message">iKernel and OneMacOS cannot run on this device (%1$s) yet because %2$s. This GPU is not supported yet; please port it yourself with OpenCode, Claude, or Codex if you want.</string>
+    <string name="oneios_gpu_reason_no_device">its driver reports Vulkan %1$s, but the iKernel GPU host finds no usable GPU device on it</string>
+    <string name="oneios_gpu_reason_features">its GPU lacks a required Vulkan feature or falls below a required compute limit</string>
+    <string name="oneios_gpu_reason_vulkan">it reports Vulkan %1$s, below the Vulkan 1.3 hardware Metal needs</string>
+    <string name="oneios_gpu_reason_ikernel">its GPU is not supported by iKernel yet</string>
+    <string name="oneios_gpu_no_report">GPU support is tracked in OneiOS #%1$d. View logs and follow existing issues.</string>
+    <string name="oneios_gpu_view_logs">View logs</string>
+    <string name="oneios_gpu_open_issue">Open #%1$d</string>
+</resources>

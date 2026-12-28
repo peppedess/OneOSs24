@@ -344,9 +344,24 @@ object OneiosConf {
         return Row(sw, show.valueOf(sw))
     }
 
+    /**
+     * Returns the `ikernel-gpu-engine` switch row whenever the staged runtime catalog recognizes the switch
+     * (in `switches` or `keys`), so the Switches UI can surface a prominent Reims vs UniXNU/NativeMetal picker.
+     */
+    fun ikernelGpuEngineRow(catalog: Catalog, show: Show): Row? {
+        val sw = catalog.switches.firstOrNull { it.name == OneiosIkernelGpuEngine.SWITCH_NAME }
+            ?: if (catalog.keys.any { it.name == OneiosIkernelGpuEngine.SWITCH_NAME }) {
+                OneiosIkernelGpuEngine.fallbackSwitch()
+            } else {
+                return null
+            }
+        return Row(sw, show.valueOf(sw))
+    }
+
     /** The rows grouped by the catalog's `group`, in the catalog's order of first appearance. */
     fun groups(catalog: Catalog, show: Show): List<Group> =
-        catalog.switches.groupBy { it.group }.map { (g, list) -> Group(g, list.map { Row(it, show.valueOf(it)) }) }
+        catalog.switches.filterNot { it.name in OneiosJailbreak.keys }
+            .groupBy { it.group }.map { (g, list) -> Group(g, list.map { Row(it, show.valueOf(it)) }) }
 
     /**
      * What setting [row] to [value] sends: the default is an `unset` (the file names only what differs), anything
@@ -368,9 +383,17 @@ object OneiosConf {
     fun reset(row: Row): Change = Change.Unset(row.switch.name)
 
     /** The configured runtime engine in [show] (`set["engine"]`, falling back to scanning `text` in plain mode). */
-    fun engineOf(show: Show?): OneiosEngine {
-        if (show == null) return OneiosEngine.XNU
-        show.set["engine"]?.let { return OneiosEngine.of(it) }
+    fun engineOf(show: Show?): OneiosEngine = OneiosEngine.of(engineWordIn(show))
+
+    /**
+     * The engine [show] names, or null when it names none. With none, the switch picks iKernel on every phone whose
+     * runtime has it (OneiOS #529), which root's `engine` status line reports: prefer that over [engineOf]'s XNU.
+     */
+    fun engineSetIn(show: Show?): OneiosEngine? = engineWordIn(show)?.let { OneiosEngine.of(it) }
+
+    private fun engineWordIn(show: Show?): String? {
+        if (show == null) return null
+        show.set["engine"]?.let { return it }
         var found: String? = null
         for (raw in show.text.lineSequence()) {
             val line = raw.trim()
@@ -379,7 +402,7 @@ object OneiosConf {
             if (eq <= 0) continue
             if (line.substring(0, eq).trim() == "engine") found = line.substring(eq + 1).trim()
         }
-        return OneiosEngine.of(found)
+        return found?.takeIf { it.isNotEmpty() }
     }
 
     /**
@@ -401,11 +424,9 @@ object OneiosConf {
             unsets = OneiosEngine.IKERNEL_CLEARED_RAM_KEYS.map { Change.Unset(it) },
         )
         // Gunyah is not an xnuhost.conf engine (OneiosSystem.ENGINE_GUNYAH): the conf keeps hosted XNU.
-        OneiosEngine.XNU, OneiosEngine.GUNYAH -> if (explicitXnu) {
-            EnginePlan(sets = listOf(Change.Put("engine", OneiosEngine.XNU.word)), unsets = emptyList())
-        } else {
-            EnginePlan(sets = emptyList(), unsets = listOf(Change.Unset("engine")))
-        }
+        // Hosted XNU (and Gunyah, whose conf keeps hosted XNU) is written as engine=xnu: with no engine= the switch now
+        // picks iKernel (OneiOS #529), so removing the line would undo the pick. [explicitXnu] is kept for callers.
+        OneiosEngine.XNU, OneiosEngine.GUNYAH -> EnginePlan(sets = listOf(Change.Put("engine", OneiosEngine.XNU.word)), unsets = emptyList())
     }
 
     /**
@@ -435,9 +456,7 @@ object OneiosConf {
                 kept += "engine=${OneiosEngine.IKERNEL.word}"
                 kept += "session-mode=${OneiosSystem.MODE_TAKEOVER}"
             }
-            OneiosEngine.XNU, OneiosEngine.GUNYAH -> if (explicitXnu) {
-                kept += "engine=${OneiosEngine.XNU.word}"
-            }
+            OneiosEngine.XNU, OneiosEngine.GUNYAH -> kept += "engine=${OneiosEngine.XNU.word}"
         }
         return if (kept.isEmpty()) "" else kept.joinToString("\n") + "\n"
     }
@@ -472,6 +491,7 @@ object OneiosConf {
         val engine: OneiosEngine? = null,
     ) {
         val catalog: Catalog? get() = parts["catalog"]?.let { parseCatalog(it).getOrNull() }
+        val jailbreak: OneiosJailbreak? get() = parts["jailbreak"]?.let(OneiosJailbreak::parse)
 
         /** The file now: the tool's `conf show`, or the plain text root read. */
         val show: Show?

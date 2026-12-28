@@ -1,11 +1,27 @@
 package com.fahadali.oneos.session
 
 import android.content.Context
+import com.fahadali.oneos.R
 import com.fahadali.oneos.core.model.OneiosConf
 import com.fahadali.oneos.core.model.OneiosConfLint
 import com.fahadali.oneos.core.model.OneiosEngine
+import com.fahadali.oneos.core.model.OneiosJailbreak
 import com.fahadali.oneos.core.root.OneiosRoot
+import com.fahadali.oneos.core.root.OneiosStatus
 import com.fahadali.oneos.core.root.RootShell
+import java.io.InputStream
+
+/** Fixed APK path. Each attempt, including a retry after refreshing the root script, opens a fresh stream. */
+internal object OneiosSetupAsset {
+    private const val PATH = "oneios/jb.tgz"
+
+    fun bundled(list: (String) -> Array<String>?): Boolean =
+        list(PATH.substringBeforeLast('/'))?.contains(PATH.substringAfterLast('/')) == true
+
+    fun feed(open: (String) -> InputStream) = RootShell.Feed { out ->
+        open(PATH).use { it.copyTo(out, 128 * 1024) }
+    }
+}
 
 /**
  * xnuhost's switches on this phone (docs/oneios.md, "UI (2026-11-25)"): root's `conf` verb, which runs the staged
@@ -23,6 +39,8 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
         /** The runtime has no catalog (older than v0.1.31, or its tool has no `switches`). */
         val noCatalog: Boolean = false,
         val show: OneiosConf.Show? = null,
+        val jailbreak: OneiosJailbreak? = null,
+        val bundledJailbreak: Boolean = false,
         /** Why the last call did not work, in root's or the app's words; null when it did. */
         val problem: String? = null,
         val saved: OneiosConfLint? = null,
@@ -35,6 +53,7 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
         val saves: Int = 0,
     ) {
         val busy: Boolean get() = loading || writing
+        val installing: Boolean get() = writing && lastOp == OneiosRoot.INSTALL_JAILBREAK
         val groups: List<OneiosConf.Group>
             get() = catalog?.let { c -> show?.let { OneiosConf.groups(c, it) } }.orEmpty()
     }
@@ -49,6 +68,14 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
     }
 
     fun load(ctx: Context) = run(ctx, "load", "", write = false)
+
+    /** Only the confirmed, bundled archive. The caller cannot supply a path, URL or replacement flag. */
+    fun installJailbreak(ctx: Context) {
+        val status = OneiosJob.state.status ?: return
+        if (!state.bundledJailbreak || state.jailbreak == null || !state.tool || !status.ikernelReady ||
+            status.guestOs != OneiosStatus.GUEST_OS_IOS || OneiosGunyahPrefs.engine(ctx, status) != OneiosEngine.IKERNEL) return
+        run(ctx, OneiosRoot.INSTALL_JAILBREAK, "", write = true)
+    }
 
     /**
      * Synchronous read-only lookup of `config/xnuhost.conf` for background report/crash builders.
@@ -78,7 +105,7 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
         if (puts.isEmpty() && unsets.isEmpty()) return
         if (!canWrite()) return
         val app = ctx.applicationContext
-        update(state.copy(writing = true, problem = null, draft = null))
+        update(state.copy(writing = true, problem = null, draft = null, lastOp = if (puts.isEmpty()) "unset" else "set"))
         executor.execute {
             try {
                 val ok = puts.isEmpty() || call(app, "set", OneiosConf.stdin(puts))
@@ -106,7 +133,7 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
     fun setEngine(ctx: Context, engine: OneiosEngine) {
         if (state.busy || !canWrite()) return
         val app = ctx.applicationContext
-        update(state.copy(writing = true, problem = null, draft = null))
+        update(state.copy(writing = true, problem = null, draft = null, lastOp = "engine"))
         executor.execute {
             val ok = call(app, "engine", "${engine.word}\n")
             update(state.copy(writing = false))
@@ -114,6 +141,37 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
                 OneiosIkernelPrefs.onEngineSet(app, engine)
                 OneiosJob.refresh(app)
             }
+        }
+    }
+
+    /**
+     * Switches the iKernel guest OS in `$STAGE/config/xnuhost.conf` via `conf set` / `conf unset`.
+     * Selecting iOS (default) unsets `ikernel-os`, `ikernel-root`, and `ikernel-scratch` so iOS 27 boots normally.
+     * Selecting macOS (experimental) points iKernel at the separate macOS root and scratch directories.
+     * Refreshes [OneiosJob] status afterwards so every screen reflects the active guest OS and readiness.
+     */
+    fun setGuestOs(ctx: Context, macos: Boolean) {
+        if (state.busy || !canWrite()) return
+        val app = ctx.applicationContext
+        update(state.copy(writing = true, problem = null, draft = null, lastOp = if (macos) "set" else "unset"))
+        executor.execute {
+            val ok = if (macos) {
+                val puts = listOf(
+                    OneiosConf.Change.Put("ikernel-os", OneiosStatus.GUEST_OS_MACOS),
+                    OneiosConf.Change.Put("ikernel-root", OneiosStatus.MACOS_ROOT_PATH),
+                    OneiosConf.Change.Put("ikernel-scratch", OneiosStatus.MACOS_SCRATCH_PATH),
+                )
+                call(app, "set", OneiosConf.stdin(puts))
+            } else {
+                val unsets = listOf(
+                    OneiosConf.Change.Unset("ikernel-os"),
+                    OneiosConf.Change.Unset("ikernel-root"),
+                    OneiosConf.Change.Unset("ikernel-scratch"),
+                )
+                call(app, "unset", OneiosConf.stdin(unsets))
+            }
+            update(state.copy(writing = false))
+            if (ok) OneiosJob.refresh(app)
         }
     }
 
@@ -125,10 +183,14 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
         if (state.busy || (write && !canWrite())) return
         val app = ctx.applicationContext
         val pending = if (op == "load") State(saves = state.saves) else state
-        update(pending.copy(loading = !write, writing = write, problem = null, draft = null))
+        update(pending.copy(loading = !write, writing = write, problem = null, draft = null, lastOp = op, lastOk = false))
         executor.execute {
-            call(app, op, stdin)
+            val ok = call(app, op, stdin)
             update(state.copy(loading = false, writing = false))
+            // A raw edit or restore can select a different engine just like the picker.
+            if (ok && write && OneiosConf.engineSetIn(pending.show) != OneiosConf.engineSetIn(state.show)) {
+                OneiosJob.refresh(app)
+            }
         }
     }
 
@@ -139,13 +201,15 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
             update(state.copy(problem = "The text is over ${OneiosConf.MAX_TEXT_BYTES / 1024} KiB.", lastOp = op, lastOk = false))
             return false
         }
+        val installing = op == OneiosRoot.INSTALL_JAILBREAK
+        val input = if (installing) OneiosSetupAsset.feed(app.assets::open) else RootShell.Feed { it.write(bytes) }
         val a = try {
             OneiosRootRunner.runWithStageRefresh(
                 app = app,
                 verb = OneiosRoot.Verb.CONF,
                 args = listOf(op),
-                limitMs = LIMIT_MS,
-                stdin = RootShell.Feed { it.write(bytes) },
+                limitMs = if (installing) 300_000L else LIMIT_MS,
+                stdin = input,
                 maxLines = MAX_LINES,
                 maxLine = MAX_LINE,
                 keepProtocolLines = true,
@@ -161,6 +225,10 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
         }
         val r = OneiosConf.Reply.parse(a.lines)
         val show = r.show
+        val jailbreak = r.jailbreak
+        val bundled = if (op == "load") runCatching {
+            OneiosSetupAsset.bundled(app.assets::list)
+        }.getOrDefault(false) else state.bundledJailbreak
         val answer = if (op == "check" || !a.ok) r.answer else null
         val catalog = if (op == "load") r.catalog else state.catalog
         // The root script accepts exit 1 from check: validation errors are an ordinary result.
@@ -170,6 +238,8 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
             !a.ok && !validation -> answer?.error ?: a.problem
             op == "check" && answer?.ok != true && !validation -> answer?.error ?: "Missing conf check result"
             op != "check" && show == null && !validation -> "Missing conf show result"
+            installing && (jailbreak == null || !jailbreak.bootstrap || !jailbreak.sileo || !jailbreak.marker) ->
+                app.getString(R.string.oneios_jb_incomplete)
             else -> null
         }
         val ok = a.ok && problem == null
@@ -180,13 +250,15 @@ object OneiosConfJob : BackgroundJob<OneiosConfJob.State>(State(), "oneos-oneios
                 catalog = catalog,
                 noCatalog = catalog == null,
                 show = show ?: state.show,
+                jailbreak = if (show != null) jailbreak else state.jailbreak,
+                bundledJailbreak = bundled,
                 saved = if (show != null) OneiosConfLint.saved(show, catalog) else state.saved,
                 draft = if (answer != null && (op == "check" || validation))
                     OneiosConfLint(stdin, catalog, answer.errors, answer.warnings) else null,
                 problem = problem,
                 lastOp = op,
                 lastOk = ok,
-                saves = state.saves + if (ok && op != "load" && op != "show" && op != "check") 1 else 0,
+                saves = state.saves + if (ok && !installing && op != "load" && op != "show" && op != "check") 1 else 0,
             ),
         )
         return ok
